@@ -299,13 +299,20 @@ export async function POST(
 
                     if (sUpdErr) {
                         console.error('Rollback Case A: Error synchronizing reprocann to socios table:', sUpdErr);
-                        const { error: rbErr } = await supabaseAdmin
+                        const { data: rbData, error: rbErr } = await supabaseAdmin
                             .from('documentos_socio')
                             .update(previousSnapshot)
-                            .eq('id', existingDoc.id);
+                            .eq('id', existingDoc.id)
+                            .eq('version', updated.version)
+                            .select('id')
+                            .maybeSingle();
                         if (rbErr) {
                             console.error('CRITICAL: Compensating rollback failed on documentos_socio:', rbErr);
                             return NextResponse.json({ error: 'Fallo al sincronizar datos del socio y al revertir documento. Revisar auditoría.' }, { status: 500 });
+                        }
+                        if (!rbData) {
+                            console.warn('Compensating rollback skipped: document was modified concurrently by another administrator.');
+                            return NextResponse.json({ error: 'Fallo al sincronizar datos del socio. El documento ya fue modificado por otro usuario; revisar auditoría.' }, { status: 500 });
                         }
 
                         return NextResponse.json({ error: 'Fallo al sincronizar datos del socio. Operación revertida.' }, { status: 500 });
@@ -343,6 +350,12 @@ export async function POST(
             // Concurrency / retry safety on unique (socio_id, tipo)
             let racedSnapshot: Record<string, any> | null = null;
             if (insErr?.code === '23505') {
+                if (expected_version !== undefined && expected_version !== null) {
+                    return NextResponse.json(
+                        { error: 'Conflicto de concurrencia: el documento fue creado simultáneamente. Reintentá tras recargar.' },
+                        { status: 409 }
+                    );
+                }
                 const { data: raced } = await supabaseAdmin
                     .from('documentos_socio')
                     .select('*')

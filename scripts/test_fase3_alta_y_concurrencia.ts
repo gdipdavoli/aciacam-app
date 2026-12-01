@@ -39,8 +39,9 @@ async function main() {
     assert.ok(newPage.includes('for (let s = currentStep; s < step.num; s++)'), 'Stepper debe validar pasos intermedios al avanzar');
     assert.ok(newPage.includes('if (attachedDocs.length > 0 && !validateStep(1))'), 'Continuar sin documento debe validar si hay archivos adjuntos');
     assert.ok(newPage.includes('partialCreatedSocio') && newPage.includes('docUploadStatuses'), 'new/page.tsx debe mantener estado de recuperación parcial');
+    assert.ok(newPage.includes('partialRecoveryAfterReload') && newPage.includes('aciacam_partial_alta_v1_'), 'new/page.tsx debe soportar recuperación tras recarga F5 sin guardar binarios');
     assert.ok(newPage.includes('Reintentar documentos fallidos'), 'new/page.tsx debe ofrecer botón de reintento solo para fallidos');
-    console.log('✓ F3-2: Navegación segura (sin salto automático) y recuperación de alta parcial verificadas');
+    console.log('✓ F3-2: Navegación segura (sin salto automático) y recuperación de alta parcial (incl. F5) verificadas');
 
     // 3. Concurrencia e idempotencia en rutas API
     const uploadRoute = fs.readFileSync(path.join(ROOT, 'app/api/docs/upload/route.ts'), 'utf8');
@@ -49,7 +50,9 @@ async function main() {
     assert.ok(uploadRoute.includes('racedVersion'), 'upload/route.ts debe incrementar version ante carrera 23505');
     assert.ok(docsRoute.includes('CANONICAL_DOCUMENT_TYPES'), 'documents/route.ts debe usar CANONICAL_DOCUMENT_TYPES');
     assert.ok(docsRoute.includes('racedSnapshot') && docsRoute.includes('Compensating rollback Case B failed'), 'documents/route.ts debe proteger rollback Case B');
-    console.log('✓ F3-3: Concurrencia 23505 y rollback Case B verificados');
+    assert.ok(docsRoute.includes(".eq('version', updated.version)"), 'Rollback Case A debe filtrar por version para no pisar ediciones concurrentes');
+    assert.ok(docsRoute.includes('el documento fue creado simultáneamente'), 'Colisión 23505 con expected_version debe devolver 409');
+    console.log('✓ F3-3: Concurrencia 23505, expected_version 409 y rollback Case A/B verificados');
 
     // 4. Prueba real en copia descartable de PG17 local (prod_ux04_restore_20261119)
     const migrationSql = fs.readFileSync(

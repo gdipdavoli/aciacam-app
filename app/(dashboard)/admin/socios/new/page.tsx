@@ -168,6 +168,12 @@ export default function NewSocioWizardPage() {
     const [partialCreatedSocio, setPartialCreatedSocio] = useState<{ id: string; nombre: string; apellido: string; email?: string } | null>(null);
     const [docUploadStatuses, setDocUploadStatuses] = useState<Record<string, { status: 'pending' | 'uploaded' | 'failed'; error?: string }>>({});
     const [inviteSentForPartial, setInviteSentForPartial] = useState(false);
+    const [partialRecoveryAfterReload, setPartialRecoveryAfterReload] = useState<{
+        socio: { id: string; nombre: string; apellido: string; email?: string };
+        docs: Array<{ id: string; fileName: string; tipo: string; status: string; error?: string }>;
+    } | null>(null);
+
+    const getPartialRecoveryKey = (uid?: string | null) => (uid ? `aciacam_partial_alta_v1_${uid}` : null);
 
     // 1. Detectar borrador previo del usuario autenticado (migrando legacy sin datos clínicos ni restauración silenciosa)
     useEffect(() => {
@@ -179,8 +185,21 @@ export default function NewSocioWizardPage() {
             if (strippedClinicalData && migratedDraft) {
                 setBannerSuccess('Se detectó un borrador anterior: se eliminaron los datos clínicos sensibles antes de ofrecer su recuperación.');
             }
+            const partialKey = getPartialRecoveryKey(user.id);
+            if (partialKey) {
+                try {
+                    const rawPartial = localStorage.getItem(partialKey);
+                    if (rawPartial) {
+                        const parsed = JSON.parse(rawPartial);
+                        if (parsed?.socio?.id) setPartialRecoveryAfterReload(parsed);
+                    }
+                } catch {
+                    localStorage.removeItem(partialKey);
+                }
+            }
         } else {
             setPendingDraft(null);
+            setPartialRecoveryAfterReload(null);
         }
         setIsLoaded(true);
     }, [user?.id]);
@@ -238,6 +257,9 @@ export default function NewSocioWizardPage() {
             setPartialCreatedSocio(null);
             setDocUploadStatuses({});
             setInviteSentForPartial(false);
+            setPartialRecoveryAfterReload(null);
+            const partialKey = getPartialRecoveryKey(user?.id);
+            if (partialKey) localStorage.removeItem(partialKey);
         }
     };
 
@@ -777,15 +799,31 @@ export default function NewSocioWizardPage() {
             const hasPendingOrRejected = attachedDocs.some(d => d.verificacionEstado !== 'aprobado');
 
             if (failedDocs.length > 0) {
-                // Conservar borrador y estado de recuperación para reintentar solo los fallidos sin duplicar socio
+                // Conservar borrador y estado de recuperación (solo metadatos no binarios) para sobrevivir incluso a F5
+                const partialKey = getPartialRecoveryKey(user?.id);
+                if (partialKey) {
+                    localStorage.setItem(partialKey, JSON.stringify({
+                        socio: targetSocio,
+                        docs: attachedDocs.map(d => ({
+                            id: d.id,
+                            fileName: d.file.name,
+                            tipo: d.tipo,
+                            status: nextStatuses[d.id]?.status || 'pending',
+                            error: nextStatuses[d.id]?.error,
+                        })),
+                    }));
+                }
                 setBannerError(`Socio ${targetSocio.nombre} ${targetSocio.apellido} registrado (ID: ${targetSocio.id}), pero fallaron ${failedDocs.length} documento(s): ${failedDocs.join(', ')}. Reintentá los archivos fallidos desde esta pantalla.`);
                 return;
             }
 
             // 5. Limpieza de borrador y redirección solo cuando todos los documentos se persistieron
             clearScopedAndLegacySocioDraft(localStorage, user?.id);
+            const partialKey = getPartialRecoveryKey(user?.id);
+            if (partialKey) localStorage.removeItem(partialKey);
             setPartialCreatedSocio(null);
             setDocUploadStatuses({});
+            setPartialRecoveryAfterReload(null);
 
             if (hasPendingOrRejected) {
                 setBannerSuccess(`Socio ${targetSocio.nombre} ${targetSocio.apellido} registrado. Documentación guardada con los estados de verificación seleccionados (requiere revisión antes de habilitar dispensas).`);
@@ -860,6 +898,57 @@ export default function NewSocioWizardPage() {
                     <Trash2 size={15} /> Comenzar nueva alta
                 </button>
             </div>
+
+            {partialRecoveryAfterReload && !partialCreatedSocio && (
+                <div style={{
+                    padding: '0.9rem 1.1rem',
+                    marginBottom: '1rem',
+                    borderRadius: 'var(--radius)',
+                    border: '1px solid #d97706',
+                    backgroundColor: 'rgba(245, 158, 11, 0.08)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.6rem'
+                }}>
+                    <div style={{ fontSize: '0.88rem' }}>
+                        <strong>Alta parcial pendiente tras recarga:</strong> Socio{' '}
+                        {partialRecoveryAfterReload.socio.nombre} {partialRecoveryAfterReload.socio.apellido}{' '}
+                        (ID: <code>{partialRecoveryAfterReload.socio.id}</code>). No se almacenaron archivos en el navegador por seguridad.
+                    </div>
+                    <div style={{ fontSize: '0.8rem', color: 'hsl(var(--muted-foreground))' }}>
+                        {partialRecoveryAfterReload.docs.map(d => (
+                            <div key={d.id}>
+                                • {d.fileName} ({DOC_TYPE_LABELS[d.tipo] || d.tipo}) — <strong>{d.status === 'uploaded' ? 'Guardado' : 'Pendiente/Fallido'}</strong>
+                            </div>
+                        ))}
+                    </div>
+                    <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+                        <button
+                            type="button"
+                            onClick={() => {
+                                const k = getPartialRecoveryKey(user?.id);
+                                if (k) localStorage.removeItem(k);
+                                clearScopedAndLegacySocioDraft(localStorage, user?.id);
+                                router.push(`/admin/socios/${partialRecoveryAfterReload.socio.id}`);
+                            }}
+                            style={{ padding: '0.45rem 0.85rem', backgroundColor: '#d97706', color: '#fff', border: 'none', borderRadius: 'var(--radius)', fontSize: '0.82rem', fontWeight: 600, cursor: 'pointer' }}
+                        >
+                            Ir a la ficha del socio para completar carga
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => {
+                                const k = getPartialRecoveryKey(user?.id);
+                                if (k) localStorage.removeItem(k);
+                                setPartialRecoveryAfterReload(null);
+                            }}
+                            style={{ padding: '0.45rem 0.85rem', backgroundColor: 'transparent', border: '1px solid hsl(var(--border))', borderRadius: 'var(--radius)', fontSize: '0.82rem', cursor: 'pointer' }}
+                        >
+                            Descartar aviso
+                        </button>
+                    </div>
+                </div>
+            )}
 
             {pendingDraft && (
                 <div style={{
