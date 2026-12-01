@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { authenticate, hasStaffRole } from '@/app/lib/api-auth';
 import { isValidCalendarDate } from '@/app/lib/date-format';
+import { CANONICAL_DOCUMENT_TYPES } from '@/app/lib/document-lifecycle';
 
 export const runtime = 'nodejs';
 
@@ -138,7 +139,7 @@ export async function POST(
             ? 'declaracion_jurada'
             : rawTipo.trim();
 
-        const VALID_TIPOS = ['reprocann', 'declaracion_jurada', 'consentimiento', 'constancia_tramite', 'contrato', 'contrato_autocultivo', 'contrato_madre', 'dni'];
+        const VALID_TIPOS: readonly string[] = CANONICAL_DOCUMENT_TYPES;
         if (!VALID_TIPOS.includes(cleanTipo)) {
             return NextResponse.json({ error: `Tipo de documento inválido: ${cleanTipo}` }, { status: 400 });
         }
@@ -340,14 +341,26 @@ export async function POST(
                 .single();
 
             // Concurrency / retry safety on unique (socio_id, tipo)
+            let racedSnapshot: Record<string, any> | null = null;
             if (insErr?.code === '23505') {
                 const { data: raced } = await supabaseAdmin
                     .from('documentos_socio')
-                    .select('id, version')
+                    .select('*')
                     .eq('socio_id', id)
                     .eq('tipo', cleanTipo)
                     .maybeSingle();
                 if (raced) {
+                    racedSnapshot = {
+                        verificacion_estado: raced.verificacion_estado,
+                        verificacion_obs: raced.verificacion_obs,
+                        verificado_at: raced.verificado_at,
+                        verificado_por: raced.verificado_por,
+                        fecha_emision: raced.fecha_emision,
+                        fecha_vencimiento: raced.fecha_vencimiento,
+                        archivo_path: raced.archivo_path,
+                        version: raced.version,
+                        is_current: raced.is_current
+                    };
                     const retryPayload = { ...insertPayload, version: (raced.version || 1) + 1 };
                     delete retryPayload.created_at;
                     delete retryPayload.socio_id;
@@ -392,7 +405,13 @@ export async function POST(
 
                     if (sUpdErr) {
                         console.error('Rollback Case B: Error synchronizing reprocann to socios table:', sUpdErr);
-                        await supabaseAdmin.from('documentos_socio').delete().eq('id', inserted.id);
+                        const rbRes = racedSnapshot
+                            ? await supabaseAdmin.from('documentos_socio').update(racedSnapshot).eq('id', inserted.id)
+                            : await supabaseAdmin.from('documentos_socio').delete().eq('id', inserted.id);
+                        if (rbRes.error) {
+                            console.error('CRITICAL: Compensating rollback Case B failed on documentos_socio:', rbRes.error);
+                            return NextResponse.json({ error: 'Fallo al sincronizar datos del socio y al revertir documento. Revisar auditoría.' }, { status: 500 });
+                        }
                         return NextResponse.json({ error: 'Fallo al sincronizar datos del socio. Operación revertida.' }, { status: 500 });
                     }
                 }

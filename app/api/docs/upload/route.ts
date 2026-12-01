@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { authenticate, hasStaffRole } from '@/app/lib/api-auth';
+import { CANONICAL_DOCUMENT_TYPES } from '@/app/lib/document-lifecycle';
 
 // 🔴 CRITICAL: Force Node.js runtime for Service Role compatibility
 export const runtime = "nodejs";
@@ -47,7 +48,7 @@ export async function POST(req: NextRequest) {
             ? 'declaracion_jurada'
             : rawDocType;
 
-        const VALID_DOC_TYPES = ['reprocann', 'declaracion_jurada', 'consentimiento', 'constancia_tramite', 'contrato', 'contrato_autocultivo', 'contrato_madre', 'dni'];
+        const VALID_DOC_TYPES: readonly string[] = CANONICAL_DOCUMENT_TYPES;
         if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(socioId) || !VALID_DOC_TYPES.includes(docType)) {
             return NextResponse.json({ error: 'Tipo de documento inválido o sin clasificar' }, { status: 400 });
         }
@@ -158,9 +159,16 @@ export async function POST(req: NextRequest) {
             dbError = res.error;
 
             if (dbError?.code === '23505') {
+                const { data: raced } = await supabaseAdmin
+                    .from('documentos_socio')
+                    .select('id, version')
+                    .eq('socio_id', socioId)
+                    .eq('tipo', docType)
+                    .maybeSingle();
+                const racedVersion = (raced?.version || 1) + 1;
                 const retry = await supabaseAdmin
                     .from('documentos_socio')
-                    .update(docPayload)
+                    .update({ ...docPayload, version: racedVersion })
                     .eq('socio_id', socioId)
                     .eq('tipo', docType)
                     .select('id, verificacion_estado')

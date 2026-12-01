@@ -14,14 +14,18 @@
 
 import { calculateDaysRemaining, formatCalendarDate } from '@/app/lib/date-format';
 
-export type CanonicalDocType = 
-    | 'reprocann'
-    | 'declaracion_jurada'
-    | 'consentimiento'
-    | 'contrato'
-    | 'contrato_autocultivo'
-    | 'contrato_madre'
-    | 'dni';
+export const CANONICAL_DOCUMENT_TYPES = [
+    'dni',
+    'reprocann',
+    'declaracion_jurada',
+    'consentimiento',
+    'constancia_tramite',
+    'contrato',
+    'contrato_autocultivo',
+    'contrato_madre',
+] as const;
+
+export type CanonicalDocType = (typeof CANONICAL_DOCUMENT_TYPES)[number];
 
 export type CanonicalDocState = 
     | 'no_presentado'
@@ -50,6 +54,7 @@ export function normalizeDocType(raw: string): CanonicalDocType {
         return 'declaracion_jurada';
     }
     if (lower.includes('consentimiento')) return 'consentimiento';
+    if (lower.includes('constancia') || lower.includes('tramite')) return 'constancia_tramite';
     if (lower.includes('reprocann')) return 'reprocann';
     if (lower.includes('madre')) return 'contrato_madre';
     if (lower.includes('autocultivo')) return 'contrato_autocultivo';

@@ -5,6 +5,8 @@ export const DOC_TYPE_LABELS: Record<string, string> = {
     consentimiento: 'Consentimiento Informado',
     constancia_tramite: 'Constancia de Trámite',
     contrato: 'Contrato',
+    contrato_autocultivo: 'Contrato de Autocultivo',
+    contrato_madre: 'Contrato Madre',
     dni: 'DNI / Identidad',
 };
 
@@ -15,6 +17,8 @@ export const SELECTABLE_DOC_TYPES = [
     'consentimiento',
     'constancia_tramite',
     'contrato',
+    'contrato_autocultivo',
+    'contrato_madre',
     'dni',
 ] as const;
 

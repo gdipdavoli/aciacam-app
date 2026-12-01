@@ -165,6 +165,9 @@ export default function NewSocioWizardPage() {
     const [validationError, setValidationError] = useState<string | null>(null);
     const [bannerError, setBannerError] = useState<string | null>(null);
     const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
+    const [partialCreatedSocio, setPartialCreatedSocio] = useState<{ id: string; nombre: string; apellido: string; email?: string } | null>(null);
+    const [docUploadStatuses, setDocUploadStatuses] = useState<Record<string, { status: 'pending' | 'uploaded' | 'failed'; error?: string }>>({});
+    const [inviteSentForPartial, setInviteSentForPartial] = useState(false);
 
     // 1. Detectar borrador previo del usuario autenticado (migrando legacy sin datos clínicos ni restauración silenciosa)
     useEffect(() => {
@@ -232,6 +235,9 @@ export default function NewSocioWizardPage() {
             setCurrentStep(1);
             setValidationError(null);
             setBannerError(null);
+            setPartialCreatedSocio(null);
+            setDocUploadStatuses({});
+            setInviteSentForPartial(false);
         }
     };
 
@@ -382,13 +388,12 @@ export default function NewSocioWizardPage() {
                 setIdentityAlert(null);
             }
 
-            // Pasar automáticamente al paso 2
-            setCurrentStep(2);
+            // Permanecer en Paso 1 para que el administrador revise y confirme la clasificación antes de avanzar
+            setBannerSuccess('Lectura asistida completada. Revisá y confirmá el tipo documental de cada archivo antes de continuar al Paso 2.');
 
         } catch (e: any) {
             console.warn("Fallo de extracción asistida:", e.message);
-            setBannerError(`Nota: ${e.message}. Podés ingresar o corregir los datos manualmente.`);
-            setCurrentStep(2);
+            setBannerError(`Nota: ${e.message}. Revisá los archivos o ingresá los datos manualmente.`);
         } finally {
             setIsExtracting(false);
         }
@@ -673,41 +678,56 @@ export default function NewSocioWizardPage() {
                 ? formData.numeroTramite.trim()
                 : undefined;
 
-            // 2. Crear el socio en base de datos mediante el endpoint autenticado BFF
-            const newSocio = await StoreService.createSocio({
-                nombre: formData.nombre.trim(),
-                apellido: formData.apellido.trim(),
-                dni: formData.dni.trim(),
-                email: formData.email.trim().toLowerCase(),
-                telefono: formData.telefono.trim(),
-                direccion: formData.direccion.trim() || undefined,
-                localidad: formData.localidad.trim() || undefined,
-                fechaNacimiento: formData.fechaNacimiento,
-                envios_habilitados: formData.enviosHabilitados,
-                idempotencyKey: formData.idempotencyKey,
-                rol: 'socio',
-                // Separación institucional: El alta administrativa inicial queda en 'draft'. 
-                // La admisión como socio activo ('active') es potestad de la Comisión Directiva (Acta/Libro).
-                status: 'draft',
-                reprocann: {
-                    numeroTramite: finalNumeroTramite,
-                    fechaAlta: finalFechaAlta,
-                    fechaVencimiento: finalFechaVencimiento,
-                    tipo: formData.situacionReprocann !== 'no_posee' ? formData.tipoVinculacion : undefined,
-                    estado: formData.situacionReprocann === 'vigente' ? 'pendiente' : (formData.situacionReprocann === 'vencido' ? 'vencido' : 'pendiente')
-                } as any,
-                medicoNombre: formData.medicoNombre.trim() || undefined,
-                medicoMatricula: formData.medicoMatricula.trim() || undefined,
-                diagnosticoPrincipal: formData.diagnosticoPrincipal.trim() || undefined,
-            });
+            // 2. Crear el socio en base de datos mediante el endpoint autenticado BFF (o reutilizar el socio ya creado en alta parcial)
+            let targetSocio = partialCreatedSocio;
+            if (!targetSocio) {
+                const newSocio = await StoreService.createSocio({
+                    nombre: formData.nombre.trim(),
+                    apellido: formData.apellido.trim(),
+                    dni: formData.dni.trim(),
+                    email: formData.email.trim().toLowerCase(),
+                    telefono: formData.telefono.trim(),
+                    direccion: formData.direccion.trim() || undefined,
+                    localidad: formData.localidad.trim() || undefined,
+                    fechaNacimiento: formData.fechaNacimiento,
+                    envios_habilitados: formData.enviosHabilitados,
+                    idempotencyKey: formData.idempotencyKey,
+                    rol: 'socio',
+                    // Separación institucional: El alta administrativa inicial queda en 'draft'. 
+                    // La admisión como socio activo ('active') es potestad de la Comisión Directiva (Acta/Libro).
+                    status: 'draft',
+                    reprocann: {
+                        numeroTramite: finalNumeroTramite,
+                        fechaAlta: finalFechaAlta,
+                        fechaVencimiento: finalFechaVencimiento,
+                        tipo: formData.situacionReprocann !== 'no_posee' ? formData.tipoVinculacion : undefined,
+                        estado: formData.situacionReprocann === 'vigente' ? 'pendiente' : (formData.situacionReprocann === 'vencido' ? 'vencido' : 'pendiente')
+                    } as any,
+                    medicoNombre: formData.medicoNombre.trim() || undefined,
+                    medicoMatricula: formData.medicoMatricula.trim() || undefined,
+                    diagnosticoPrincipal: formData.diagnosticoPrincipal.trim() || undefined,
+                });
 
-            if (!newSocio?.id) {
-                throw new Error("No se pudo obtener el identificador del nuevo socio registrado");
+                if (!newSocio?.id) {
+                    throw new Error("No se pudo obtener el identificador del nuevo socio registrado");
+                }
+                targetSocio = {
+                    id: newSocio.id,
+                    nombre: newSocio.nombre,
+                    apellido: newSocio.apellido,
+                    email: newSocio.email,
+                };
+                setPartialCreatedSocio(targetSocio);
             }
 
-            // 3. Persistir cada documento adjunto con su estado de verificación explícito y guardas de vigencia
+            // 3. Persistir únicamente los documentos pendientes o fallidos
+            const nextStatuses: Record<string, { status: 'pending' | 'uploaded' | 'failed'; error?: string }> = { ...docUploadStatuses };
             const failedDocs: string[] = [];
+
             for (const doc of attachedDocs) {
+                if (nextStatuses[doc.id]?.status === 'uploaded') {
+                    continue;
+                }
                 try {
                     const docConfig = DOC_CONFIG[doc.tipo] || { hasExpiration: false };
                     const isReprocann = doc.tipo === 'reprocann';
@@ -721,7 +741,7 @@ export default function NewSocioWizardPage() {
                         : undefined;
 
                     await StorageService.uploadSocioDocument({
-                        socioId: newSocio.id,
+                        socioId: targetSocio.id,
                         docType: doc.tipo,
                         file: doc.file,
                         fechaEmision: effectiveFechaEmision,
@@ -730,42 +750,52 @@ export default function NewSocioWizardPage() {
                         verificacionEstado: doc.verificacionEstado || 'pendiente',
                         verificacionObs: doc.verificacionObs
                     });
+                    nextStatuses[doc.id] = { status: 'uploaded' };
                 } catch (docErr: any) {
                     console.warn(`Error al adjuntar documento ${doc.file.name}:`, docErr.message);
+                    nextStatuses[doc.id] = { status: 'failed', error: docErr.message || 'Error al subir archivo' };
                     failedDocs.push(doc.file.name);
                 }
             }
+            setDocUploadStatuses(nextStatuses);
 
-            // 4. Enviar invitación por email si fue solicitada
-            if (shouldInvite && newSocio.email) {
+            // 4. Enviar invitación por email si fue solicitada y aún no se envió
+            if (shouldInvite && targetSocio.email && !inviteSentForPartial) {
                 try {
-                    await fetch(`/api/admin/socios/${newSocio.id}/invite`, {
+                    const inviteRes = await fetch(`/api/admin/socios/${targetSocio.id}/invite`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' }
                     });
+                    if (inviteRes.ok) {
+                        setInviteSentForPartial(true);
+                    }
                 } catch (inviteErr) {
                     console.warn("No se pudo enviar el correo de activación automática:", inviteErr);
                 }
             }
 
-            // 5. Limpieza de borrador y reporte transparente del resultado
-            clearScopedAndLegacySocioDraft(localStorage, user?.id);
             const hasPendingOrRejected = attachedDocs.some(d => d.verificacionEstado !== 'aprobado');
 
             if (failedDocs.length > 0) {
-                setBannerError(`Socio ${newSocio.nombre} ${newSocio.apellido} registrado, pero hubo fallos al adjuntar los siguientes documentos: ${failedDocs.join(', ')}. Podés cargarlos nuevamente desde la ficha del socio.`);
+                // Conservar borrador y estado de recuperación para reintentar solo los fallidos sin duplicar socio
+                setBannerError(`Socio ${targetSocio.nombre} ${targetSocio.apellido} registrado (ID: ${targetSocio.id}), pero fallaron ${failedDocs.length} documento(s): ${failedDocs.join(', ')}. Reintentá los archivos fallidos desde esta pantalla.`);
+                return;
+            }
+
+            // 5. Limpieza de borrador y redirección solo cuando todos los documentos se persistieron
+            clearScopedAndLegacySocioDraft(localStorage, user?.id);
+            setPartialCreatedSocio(null);
+            setDocUploadStatuses({});
+
+            if (hasPendingOrRejected) {
+                setBannerSuccess(`Socio ${targetSocio.nombre} ${targetSocio.apellido} registrado. Documentación guardada con los estados de verificación seleccionados (requiere revisión antes de habilitar dispensas).`);
                 setTimeout(() => {
-                    router.push(`/admin/socios/${newSocio.id}`);
-                }, 3500);
-            } else if (hasPendingOrRejected) {
-                setBannerSuccess(`Socio ${newSocio.nombre} ${newSocio.apellido} registrado. Documentación guardada con los estados de verificación seleccionados (requiere revisión antes de habilitar dispensas).`);
-                setTimeout(() => {
-                    router.push(`/admin/socios/${newSocio.id}`);
+                    router.push(`/admin/socios/${targetSocio.id}`);
                 }, 1800);
             } else {
-                setBannerSuccess(`Socio ${newSocio.nombre} ${newSocio.apellido} registrado exitosamente. Documentación verificada y persistida.`);
+                setBannerSuccess(`Socio ${targetSocio.nombre} ${targetSocio.apellido} registrado exitosamente. Documentación verificada y persistida.`);
                 setTimeout(() => {
-                    router.push(`/admin/socios/${newSocio.id}`);
+                    router.push(`/admin/socios/${targetSocio.id}`);
                 }, 1200);
             }
 
@@ -895,9 +925,15 @@ export default function NewSocioWizardPage() {
                         <div
                             key={step.num}
                             onClick={() => {
-                                if (step.num < currentStep || validateStep(currentStep)) {
+                                if (step.num < currentStep) {
+                                    setValidationError(null);
                                     setCurrentStep(step.num);
+                                    return;
                                 }
+                                for (let s = currentStep; s < step.num; s++) {
+                                    if (!validateStep(s)) return;
+                                }
+                                setCurrentStep(step.num);
                             }}
                             style={{
                                 display: 'flex',
@@ -1159,6 +1195,9 @@ export default function NewSocioWizardPage() {
                             <button
                                 type="button"
                                 onClick={() => {
+                                    if (attachedDocs.length > 0 && !validateStep(1)) {
+                                        return;
+                                    }
                                     handleChange('situacionReprocann', 'no_posee');
                                     setCurrentStep(3);
                                 }}
@@ -2342,6 +2381,72 @@ export default function NewSocioWizardPage() {
                                 </div>
                             )}
                         </div>
+
+                        {/* Panel de Recuperación ante Alta Parcial */}
+                        {partialCreatedSocio && (
+                            <div style={{
+                                padding: '1rem 1.25rem',
+                                borderRadius: 'var(--radius)',
+                                border: '1px solid #d97706',
+                                backgroundColor: 'rgba(245, 158, 11, 0.08)',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '0.75rem'
+                            }}>
+                                <div style={{ fontWeight: 600, fontSize: '0.95rem' }}>
+                                    Alta parcial registrada — Socio ID: <code>{partialCreatedSocio.id}</code>
+                                </div>
+                                <div style={{ fontSize: '0.85rem', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                                    {attachedDocs.map(doc => {
+                                        const st = docUploadStatuses[doc.id]?.status || 'pending';
+                                        const err = docUploadStatuses[doc.id]?.error;
+                                        return (
+                                            <div key={doc.id} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem' }}>
+                                                <span>{doc.file.name} ({DOC_TYPE_LABELS[doc.tipo] || doc.tipo})</span>
+                                                <span style={{ fontWeight: 600, color: st === 'uploaded' ? '#16a34a' : (st === 'failed' ? '#dc2626' : '#d97706') }}>
+                                                    {st === 'uploaded' ? 'Guardado' : (st === 'failed' ? `Fallido: ${err || 'Error'}` : 'Pendiente')}
+                                                </span>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                                <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+                                    <button
+                                        type="button"
+                                        disabled={loading}
+                                        onClick={() => handleSubmit(false, false)}
+                                        style={{
+                                            padding: '0.6rem 1rem',
+                                            backgroundColor: '#d97706',
+                                            color: '#fff',
+                                            border: 'none',
+                                            borderRadius: 'var(--radius)',
+                                            fontWeight: 600,
+                                            cursor: loading ? 'not-allowed' : 'pointer'
+                                        }}
+                                    >
+                                        {loading ? 'Reintentando...' : 'Reintentar documentos fallidos'}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={loading}
+                                        onClick={() => {
+                                            clearScopedAndLegacySocioDraft(localStorage, user?.id);
+                                            router.push(`/admin/socios/${partialCreatedSocio.id}`);
+                                        }}
+                                        style={{
+                                            padding: '0.6rem 1rem',
+                                            backgroundColor: 'transparent',
+                                            border: '1px solid hsl(var(--border))',
+                                            borderRadius: 'var(--radius)',
+                                            cursor: loading ? 'not-allowed' : 'pointer'
+                                        }}
+                                    >
+                                        Ir a la ficha del socio
+                                    </button>
+                                </div>
+                            </div>
+                        )}
 
                         {/* Botones de Confirmación Final */}
                         <div style={{
