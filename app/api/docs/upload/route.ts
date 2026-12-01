@@ -47,7 +47,8 @@ export async function POST(req: NextRequest) {
             ? 'declaracion_jurada'
             : rawDocType;
 
-        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(socioId) || !/^[a-zA-Z0-9_-]+$/.test(docType) || docType === 'sin_clasificar') {
+        const VALID_DOC_TYPES = ['reprocann', 'declaracion_jurada', 'consentimiento', 'constancia_tramite', 'contrato', 'contrato_autocultivo', 'contrato_madre', 'dni'];
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(socioId) || !VALID_DOC_TYPES.includes(docType)) {
             return NextResponse.json({ error: 'Tipo de documento inválido o sin clasificar' }, { status: 400 });
         }
         

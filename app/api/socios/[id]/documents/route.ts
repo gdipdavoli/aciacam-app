@@ -125,7 +125,8 @@ export async function POST(
             fecha_vencimiento,
             monto,
             observaciones,
-            numero_tramite
+            numero_tramite,
+            expected_version
         } = body;
 
         if (!rawTipo || typeof rawTipo !== 'string') {
@@ -137,7 +138,7 @@ export async function POST(
             ? 'declaracion_jurada'
             : rawTipo.trim();
 
-        const VALID_TIPOS = ['reprocann', 'declaracion_jurada', 'consentimiento', 'contrato', 'contrato_autocultivo', 'contrato_madre', 'dni'];
+        const VALID_TIPOS = ['reprocann', 'declaracion_jurada', 'consentimiento', 'constancia_tramite', 'contrato', 'contrato_autocultivo', 'contrato_madre', 'dni'];
         if (!VALID_TIPOS.includes(cleanTipo)) {
             return NextResponse.json({ error: `Tipo de documento inválido: ${cleanTipo}` }, { status: 400 });
         }
@@ -210,6 +211,14 @@ export async function POST(
         const isNewFile = Boolean(archivo_path && existingDoc?.archivo_path && archivo_path !== existingDoc.archivo_path);
 
         if (existingDoc) {
+            const currentVersion = existingDoc.version ?? 1;
+            if (expected_version !== undefined && expected_version !== null && Number(expected_version) !== currentVersion) {
+                return NextResponse.json(
+                    { error: 'El documento fue modificado por otro usuario. Recargá los datos antes de guardar.' },
+                    { status: 409 }
+                );
+            }
+
             const previousSnapshot = {
                 verificacion_estado: existingDoc.verificacion_estado,
                 verificacion_obs: existingDoc.verificacion_obs,
@@ -224,7 +233,7 @@ export async function POST(
 
             const updates: any = {
                 is_current: true,
-                version: isNewFile ? (existingDoc.version || 1) + 1 : (existingDoc.version || 1)
+                version: isNewFile ? currentVersion + 1 : currentVersion
             };
 
             if (verificacion_estado !== undefined) {
@@ -243,16 +252,26 @@ export async function POST(
             if (fecha_vencimiento !== undefined) updates.fecha_vencimiento = fecha_vencimiento || null;
             if (archivo_path) updates.archivo_path = archivo_path;
 
-            const { data: updated, error: updErr } = await supabaseAdmin
+            let updQuery = supabaseAdmin
                 .from('documentos_socio')
                 .update(updates)
-                .eq('id', existingDoc.id)
+                .eq('id', existingDoc.id);
+            if (existingDoc.version !== null && existingDoc.version !== undefined) {
+                updQuery = updQuery.eq('version', existingDoc.version);
+            }
+            const { data: updated, error: updErr } = await updQuery
                 .select()
-                .single();
+                .maybeSingle();
 
             if (updErr) {
                 console.error('Error updating existing documento_socio:', updErr);
                 return NextResponse.json({ error: updErr.message }, { status: 500 });
+            }
+            if (!updated) {
+                return NextResponse.json(
+                    { error: 'Conflicto de concurrencia: el documento fue actualizado simultáneamente. Reintentá tras recargar.' },
+                    { status: 409 }
+                );
             }
             resultDoc = updated;
 
@@ -279,10 +298,14 @@ export async function POST(
 
                     if (sUpdErr) {
                         console.error('Rollback Case A: Error synchronizing reprocann to socios table:', sUpdErr);
-                        await supabaseAdmin
+                        const { error: rbErr } = await supabaseAdmin
                             .from('documentos_socio')
                             .update(previousSnapshot)
                             .eq('id', existingDoc.id);
+                        if (rbErr) {
+                            console.error('CRITICAL: Compensating rollback failed on documentos_socio:', rbErr);
+                            return NextResponse.json({ error: 'Fallo al sincronizar datos del socio y al revertir documento. Revisar auditoría.' }, { status: 500 });
+                        }
 
                         return NextResponse.json({ error: 'Fallo al sincronizar datos del socio. Operación revertida.' }, { status: 500 });
                     }
