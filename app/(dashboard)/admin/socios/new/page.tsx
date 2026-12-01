@@ -169,11 +169,15 @@ export default function NewSocioWizardPage() {
     const [docUploadStatuses, setDocUploadStatuses] = useState<Record<string, { status: 'pending' | 'uploaded' | 'failed'; error?: string }>>({});
     const [inviteSentForPartial, setInviteSentForPartial] = useState(false);
     const [partialRecoveryAfterReload, setPartialRecoveryAfterReload] = useState<{
-        socio: { id: string; nombre: string; apellido: string; email?: string };
-        docs: Array<{ id: string; fileName: string; tipo: string; status: string; error?: string }>;
+        socioId: string;
+        pendingTipos: string[];
     } | null>(null);
 
-    const getPartialRecoveryKey = (uid?: string | null) => (uid ? `aciacam_partial_alta_v1_${uid}` : null);
+    const getPartialRecoveryEnvKey = () => {
+        const raw = (process.env.NEXT_PUBLIC_SUPABASE_URL || (typeof window !== 'undefined' ? window.location.host : 'local'));
+        return raw.replace(/[^a-zA-Z0-9]/g, '_').slice(-24);
+    };
+    const getPartialRecoveryKey = (uid?: string | null) => (uid ? `aciacam_partial_alta_v2_${getPartialRecoveryEnvKey()}_${uid}` : null);
 
     // 1. Detectar borrador previo del usuario autenticado (migrando legacy sin datos clínicos ni restauración silenciosa)
     useEffect(() => {
@@ -185,13 +189,38 @@ export default function NewSocioWizardPage() {
             if (strippedClinicalData && migratedDraft) {
                 setBannerSuccess('Se detectó un borrador anterior: se eliminaron los datos clínicos sensibles antes de ofrecer su recuperación.');
             }
+            const legacyPartialKey = `aciacam_partial_alta_v1_${user.id}`;
+            if (localStorage.getItem(legacyPartialKey)) localStorage.removeItem(legacyPartialKey);
             const partialKey = getPartialRecoveryKey(user.id);
             if (partialKey) {
                 try {
                     const rawPartial = localStorage.getItem(partialKey);
                     if (rawPartial) {
                         const parsed = JSON.parse(rawPartial);
-                        if (parsed?.socio?.id) setPartialRecoveryAfterReload(parsed);
+                        if (parsed?.socioId && parsed?.userId === user.id && parsed?.envKey === getPartialRecoveryEnvKey() && Array.isArray(parsed?.pendingTipos)) {
+                            fetch(`/api/socios/${parsed.socioId}/documents`)
+                                .then(async (res) => {
+                                    if (!res.ok) {
+                                        localStorage.removeItem(partialKey);
+                                        setPartialRecoveryAfterReload(null);
+                                        return;
+                                    }
+                                    const data = await res.json();
+                                    const serverTipos = new Set((data?.documents || []).filter((d: any) => d?.archivo_path).map((d: any) => d.tipo));
+                                    const remaining = (parsed.pendingTipos as string[]).filter(t => !serverTipos.has(t));
+                                    if (remaining.length === 0) {
+                                        localStorage.removeItem(partialKey);
+                                        setPartialRecoveryAfterReload(null);
+                                    } else {
+                                        setPartialRecoveryAfterReload({ socioId: parsed.socioId, pendingTipos: remaining });
+                                    }
+                                })
+                                .catch(() => {
+                                    setPartialRecoveryAfterReload({ socioId: parsed.socioId, pendingTipos: parsed.pendingTipos });
+                                });
+                        } else {
+                            localStorage.removeItem(partialKey);
+                        }
                     }
                 } catch {
                     localStorage.removeItem(partialKey);
@@ -799,18 +828,15 @@ export default function NewSocioWizardPage() {
             const hasPendingOrRejected = attachedDocs.some(d => d.verificacionEstado !== 'aprobado');
 
             if (failedDocs.length > 0) {
-                // Conservar borrador y estado de recuperación (solo metadatos no binarios) para sobrevivir incluso a F5
+                // Conservar únicamente identificadores mínimos no sensibles (sin PII, nombres de archivo ni errores)
                 const partialKey = getPartialRecoveryKey(user?.id);
-                if (partialKey) {
+                if (partialKey && user?.id) {
                     localStorage.setItem(partialKey, JSON.stringify({
-                        socio: targetSocio,
-                        docs: attachedDocs.map(d => ({
-                            id: d.id,
-                            fileName: d.file.name,
-                            tipo: d.tipo,
-                            status: nextStatuses[d.id]?.status || 'pending',
-                            error: nextStatuses[d.id]?.error,
-                        })),
+                        envKey: getPartialRecoveryEnvKey(),
+                        userId: user.id,
+                        socioId: targetSocio.id,
+                        pendingTipos: attachedDocs.filter(d => nextStatuses[d.id]?.status !== 'uploaded').map(d => d.tipo),
+                        updatedAt: new Date().toISOString(),
                     }));
                 }
                 setBannerError(`Socio ${targetSocio.nombre} ${targetSocio.apellido} registrado (ID: ${targetSocio.id}), pero fallaron ${failedDocs.length} documento(s): ${failedDocs.join(', ')}. Reintentá los archivos fallidos desde esta pantalla.`);
@@ -911,14 +937,13 @@ export default function NewSocioWizardPage() {
                     gap: '0.6rem'
                 }}>
                     <div style={{ fontSize: '0.88rem' }}>
-                        <strong>Alta parcial pendiente tras recarga:</strong> Socio{' '}
-                        {partialRecoveryAfterReload.socio.nombre} {partialRecoveryAfterReload.socio.apellido}{' '}
-                        (ID: <code>{partialRecoveryAfterReload.socio.id}</code>). No se almacenaron archivos en el navegador por seguridad.
+                        <strong>Alta parcial pendiente tras recarga:</strong> Socio ID <code>{partialRecoveryAfterReload.socioId}</code>.
+                        Estado reconstruido desde el servidor (sin datos personales ni archivos en el navegador).
                     </div>
                     <div style={{ fontSize: '0.8rem', color: 'hsl(var(--muted-foreground))' }}>
-                        {partialRecoveryAfterReload.docs.map(d => (
-                            <div key={d.id}>
-                                • {d.fileName} ({DOC_TYPE_LABELS[d.tipo] || d.tipo}) — <strong>{d.status === 'uploaded' ? 'Guardado' : 'Pendiente/Fallido'}</strong>
+                        {partialRecoveryAfterReload.pendingTipos.map((tipo, idx) => (
+                            <div key={`${tipo}-${idx}`}>
+                                • {DOC_TYPE_LABELS[tipo] || tipo} — <strong>Pendiente</strong>
                             </div>
                         ))}
                     </div>
@@ -929,7 +954,7 @@ export default function NewSocioWizardPage() {
                                 const k = getPartialRecoveryKey(user?.id);
                                 if (k) localStorage.removeItem(k);
                                 clearScopedAndLegacySocioDraft(localStorage, user?.id);
-                                router.push(`/admin/socios/${partialRecoveryAfterReload.socio.id}`);
+                                router.push(`/admin/socios/${partialRecoveryAfterReload.socioId}`);
                             }}
                             style={{ padding: '0.45rem 0.85rem', backgroundColor: '#d97706', color: '#fff', border: 'none', borderRadius: 'var(--radius)', fontSize: '0.82rem', fontWeight: 600, cursor: 'pointer' }}
                         >

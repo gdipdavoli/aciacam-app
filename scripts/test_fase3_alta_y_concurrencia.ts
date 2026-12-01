@@ -39,9 +39,9 @@ async function main() {
     assert.ok(newPage.includes('for (let s = currentStep; s < step.num; s++)'), 'Stepper debe validar pasos intermedios al avanzar');
     assert.ok(newPage.includes('if (attachedDocs.length > 0 && !validateStep(1))'), 'Continuar sin documento debe validar si hay archivos adjuntos');
     assert.ok(newPage.includes('partialCreatedSocio') && newPage.includes('docUploadStatuses'), 'new/page.tsx debe mantener estado de recuperación parcial');
-    assert.ok(newPage.includes('partialRecoveryAfterReload') && newPage.includes('aciacam_partial_alta_v1_'), 'new/page.tsx debe soportar recuperación tras recarga F5 sin guardar binarios');
+    assert.ok(newPage.includes('partialRecoveryAfterReload') && newPage.includes('aciacam_partial_alta_v2_'), 'new/page.tsx debe soportar recuperación tras recarga F5 aislada por entorno/usuario sin PII');
     assert.ok(newPage.includes('Reintentar documentos fallidos'), 'new/page.tsx debe ofrecer botón de reintento solo para fallidos');
-    console.log('✓ F3-2: Navegación segura (sin salto automático) y recuperación de alta parcial (incl. F5) verificadas');
+    console.log('✓ F3-2: Navegación segura (sin salto automático) y recuperación de alta parcial (incl. F5 sin PII) verificadas');
 
     // 3. Concurrencia e idempotencia en rutas API
     const uploadRoute = fs.readFileSync(path.join(ROOT, 'app/api/docs/upload/route.ts'), 'utf8');
@@ -50,9 +50,9 @@ async function main() {
     assert.ok(uploadRoute.includes('racedVersion'), 'upload/route.ts debe incrementar version ante carrera 23505');
     assert.ok(docsRoute.includes('CANONICAL_DOCUMENT_TYPES'), 'documents/route.ts debe usar CANONICAL_DOCUMENT_TYPES');
     assert.ok(docsRoute.includes('racedSnapshot') && docsRoute.includes('Compensating rollback Case B failed'), 'documents/route.ts debe proteger rollback Case B');
-    assert.ok(docsRoute.includes(".eq('version', updated.version)"), 'Rollback Case A debe filtrar por version para no pisar ediciones concurrentes');
+    assert.ok(docsRoute.includes('applyCasFilter') && docsRoute.includes('CAS_COMPENSATION_FIELDS') && docsRoute.includes('CONCURRENT_COMPENSATION_CONFLICT'), 'Rollback Case A/B debe usar CAS completo sin depender solo de version');
     assert.ok(docsRoute.includes('el documento fue creado simultáneamente'), 'Colisión 23505 con expected_version debe devolver 409');
-    console.log('✓ F3-3: Concurrencia 23505, expected_version 409 y rollback Case A/B verificados');
+    console.log('✓ F3-3: Concurrencia 23505, expected_version 409 y rollback CAS Case A/B verificados');
 
     // 4. Prueba real en copia descartable de PG17 local (prod_ux04_restore_20261119)
     const migrationSql = fs.readFileSync(
@@ -126,6 +126,21 @@ async function main() {
             if (err.code === '23514') invalidRejected = true;
         }
         assert.equal(invalidRejected, true, 'sin_clasificar debe ser rechazado por documentos_socio_tipo_check');
+        await testPg.query('ROLLBACK');
+
+        // Prueba real de CAS rollback ante edición concurrente de metadatos (sin incremento de version)
+        await testPg.query('BEGIN');
+        const casSocioId = '00000000-0000-4000-8000-00000000f399';
+        await testPg.query(`INSERT INTO public.socios (id, nombre, apellido, dni, email, status) VALUES ($1, 'Cas', 'Test', 'F3-CAS-1', 'f3-cas@test.invalid', 'draft')`, [casSocioId]);
+        const insCas = await testPg.query(`INSERT INTO public.documentos_socio (socio_id, tipo, archivo_path, verificacion_estado, verificacion_obs, version, is_current) VALUES ($1, 'reprocann', 'test/cas.pdf', 'pendiente', 'obs_a', 1, true) RETURNING id`, [casSocioId]);
+        const casDocId = insCas.rows[0].id;
+        // Admin B modifica verificacion_obs sin cambiar version (1 -> 1)
+        await testPg.query(`UPDATE public.documentos_socio SET verificacion_obs = 'obs_admin_b' WHERE id = $1`, [casDocId]);
+        // Rollback CAS de Admin A esperando verificacion_obs = 'obs_a' y version = 1 debe afectar 0 filas
+        const casRb = await testPg.query(`UPDATE public.documentos_socio SET verificacion_obs = 'obs_orig' WHERE id = $1 AND version = 1 AND verificacion_obs = 'obs_a' RETURNING id`, [casDocId]);
+        assert.equal(casRb.rowCount, 0, 'CAS rollback no debe sobrescribir modificación concurrente de metadatos');
+        const casVerify = await testPg.query(`SELECT verificacion_obs FROM public.documentos_socio WHERE id = $1`, [casDocId]);
+        assert.equal(casVerify.rows[0].verificacion_obs, 'obs_admin_b');
         await testPg.query('ROLLBACK');
 
         // Verificar reversibilidad (rollback de la migración)

@@ -17,6 +17,31 @@ const supabaseAdmin = createClient(
     }
 );
 
+const CAS_COMPENSATION_FIELDS = [
+    'version',
+    'archivo_path',
+    'verificacion_estado',
+    'verificacion_obs',
+    'verificado_at',
+    'verificado_por',
+    'fecha_emision',
+    'fecha_vencimiento',
+    'is_current',
+];
+
+function applyCasFilter(query: any, expectedRow: Record<string, any>, fields: string[]) {
+    let q = query;
+    for (const f of fields) {
+        const val = expectedRow?.[f];
+        if (val === null || val === undefined) {
+            q = q.is(f, null);
+        } else {
+            q = q.eq(f, val);
+        }
+    }
+    return q;
+}
+
 export async function GET(
     request: NextRequest,
     context: { params: Promise<{ id: string }> }
@@ -299,11 +324,12 @@ export async function POST(
 
                     if (sUpdErr) {
                         console.error('Rollback Case A: Error synchronizing reprocann to socios table:', sUpdErr);
-                        const { data: rbData, error: rbErr } = await supabaseAdmin
+                        let rbQuery = supabaseAdmin
                             .from('documentos_socio')
                             .update(previousSnapshot)
-                            .eq('id', existingDoc.id)
-                            .eq('version', updated.version)
+                            .eq('id', existingDoc.id);
+                        rbQuery = applyCasFilter(rbQuery, updated, CAS_COMPENSATION_FIELDS);
+                        const { data: rbData, error: rbErr } = await rbQuery
                             .select('id')
                             .maybeSingle();
                         if (rbErr) {
@@ -311,7 +337,7 @@ export async function POST(
                             return NextResponse.json({ error: 'Fallo al sincronizar datos del socio y al revertir documento. Revisar auditoría.' }, { status: 500 });
                         }
                         if (!rbData) {
-                            console.warn('Compensating rollback skipped: document was modified concurrently by another administrator.');
+                            console.warn('CONCURRENT_COMPENSATION_CONFLICT Case A: document modified concurrently by another administrator.');
                             return NextResponse.json({ error: 'Fallo al sincronizar datos del socio. El documento ya fue modificado por otro usuario; revisar auditoría.' }, { status: 500 });
                         }
 
@@ -418,12 +444,18 @@ export async function POST(
 
                     if (sUpdErr) {
                         console.error('Rollback Case B: Error synchronizing reprocann to socios table:', sUpdErr);
-                        const rbRes = racedSnapshot
-                            ? await supabaseAdmin.from('documentos_socio').update(racedSnapshot).eq('id', inserted.id)
-                            : await supabaseAdmin.from('documentos_socio').delete().eq('id', inserted.id);
+                        let rbQuery = racedSnapshot
+                            ? supabaseAdmin.from('documentos_socio').update(racedSnapshot).eq('id', inserted.id)
+                            : supabaseAdmin.from('documentos_socio').delete().eq('id', inserted.id);
+                        rbQuery = applyCasFilter(rbQuery, inserted, CAS_COMPENSATION_FIELDS);
+                        const rbRes = await rbQuery.select('id').maybeSingle();
                         if (rbRes.error) {
                             console.error('CRITICAL: Compensating rollback Case B failed on documentos_socio:', rbRes.error);
                             return NextResponse.json({ error: 'Fallo al sincronizar datos del socio y al revertir documento. Revisar auditoría.' }, { status: 500 });
+                        }
+                        if (!rbRes.data) {
+                            console.warn('CONCURRENT_COMPENSATION_CONFLICT Case B: document modified concurrently by another administrator.');
+                            return NextResponse.json({ error: 'Fallo al sincronizar datos del socio. El documento ya fue modificado por otro usuario; revisar auditoría.' }, { status: 500 });
                         }
                         return NextResponse.json({ error: 'Fallo al sincronizar datos del socio. Operación revertida.' }, { status: 500 });
                     }
