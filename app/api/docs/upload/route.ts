@@ -35,6 +35,7 @@ export async function POST(req: NextRequest) {
         const numeroTramite = (formData.get('numeroTramite') as string | null) || null;
         const rawVerificacionEstado = (formData.get('verificacionEstado') as string | null) || null;
         const rawVerificacionObs = (formData.get('verificacionObs') as string | null) || null;
+        const storageOnly = formData.get('storageOnly') === 'true';
 
         if (!file || !socioId || !rawDocType) {
             return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
@@ -46,8 +47,8 @@ export async function POST(req: NextRequest) {
             ? 'declaracion_jurada'
             : rawDocType;
 
-        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(socioId) || !/^[a-zA-Z0-9_-]+$/.test(docType)) {
-            return NextResponse.json({ error: 'Documento inválido' }, { status: 400 });
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(socioId) || !/^[a-zA-Z0-9_-]+$/.test(docType) || docType === 'sin_clasificar') {
+            return NextResponse.json({ error: 'Tipo de documento inválido o sin clasificar' }, { status: 400 });
         }
         
         const isStaff = await hasStaffRole(user, supabaseAdmin);
@@ -83,6 +84,10 @@ export async function POST(req: NextRequest) {
         if (uploadError) {
             console.error("Supabase Storage Upload Error:", uploadError);
             return NextResponse.json({ error: uploadError.message }, { status: 500 });
+        }
+
+        if (storageOnly) {
+            return NextResponse.json({ path: uploadData.path, success: true }, { status: 200 });
         }
 
         // 2. Look up existing document row for (socio_id, tipo) respecting unique constraint
@@ -166,6 +171,8 @@ export async function POST(req: NextRequest) {
 
         if (dbError) {
             console.error("Supabase DB Save Error:", dbError);
+            // Clean up newly uploaded file so no orphaned file remains when DB persistence fails
+            await supabaseAdmin.storage.from(bucket).remove([path]).catch(() => {});
             return NextResponse.json({ error: "Upload successful but DB insert failed: " + dbError.message }, { status: 500 });
         }
 

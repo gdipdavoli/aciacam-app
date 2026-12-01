@@ -52,7 +52,7 @@ export async function GET(
 
         let query = supabaseAdmin
             .from('documentos_socio')
-            .select('id, socio_id, tipo, archivo_path, estado, verificacion_estado, verificacion_obs, verificado_at, verificado_por, fecha_emision, fecha_vencimiento, version, supersedes_document_id, is_current, created_at, updated_at')
+            .select('id, socio_id, tipo, archivo_path, estado, verificacion_estado, verificacion_obs, verificado_at, verificado_por, fecha_emision, fecha_vencimiento, version, supersedes_document_id, is_current, created_at')
             .eq('socio_id', id);
 
         if (tipoFilter) {
@@ -172,14 +172,18 @@ export async function POST(
             }
         }
 
-        // Fetch current document of this type
-        const { data: existingDoc } = await supabaseAdmin
+        // Fetch existing document for (socio_id, tipo) respecting documentos_socio_unique_socio_tipo
+        const { data: existingDoc, error: existingErr } = await supabaseAdmin
             .from('documentos_socio')
             .select('*')
             .eq('socio_id', id)
             .eq('tipo', cleanTipo)
-            .eq('is_current', true)
             .maybeSingle();
+
+        if (existingErr) {
+            console.error('Error fetching existing documento_socio:', existingErr);
+            return NextResponse.json({ error: existingErr.message }, { status: 500 });
+        }
 
         const effectivePath = archivo_path || existingDoc?.archivo_path;
 
@@ -202,11 +206,10 @@ export async function POST(
         let resultDoc: any = null;
         const now = new Date().toISOString();
 
-        // 4. Persistence with History, Atomicity and Versioning
-        const isNewFile = archivo_path && existingDoc?.archivo_path && (archivo_path !== existingDoc.archivo_path);
+        // 4. Persistence respecting documentos_socio_unique_socio_tipo (without updated_at column)
+        const isNewFile = Boolean(archivo_path && existingDoc?.archivo_path && archivo_path !== existingDoc.archivo_path);
 
-        if (existingDoc && !isNewFile) {
-            // Case A: Update existing current document metadata / verification
+        if (existingDoc) {
             const previousSnapshot = {
                 verificacion_estado: existingDoc.verificacion_estado,
                 verificacion_obs: existingDoc.verificacion_obs,
@@ -214,11 +217,14 @@ export async function POST(
                 verificado_por: existingDoc.verificado_por,
                 fecha_emision: existingDoc.fecha_emision,
                 fecha_vencimiento: existingDoc.fecha_vencimiento,
-                archivo_path: existingDoc.archivo_path
+                archivo_path: existingDoc.archivo_path,
+                version: existingDoc.version,
+                is_current: existingDoc.is_current
             };
 
             const updates: any = {
-                updated_at: now
+                is_current: true,
+                version: isNewFile ? (existingDoc.version || 1) + 1 : (existingDoc.version || 1)
             };
 
             if (verificacion_estado !== undefined) {
@@ -273,7 +279,6 @@ export async function POST(
 
                     if (sUpdErr) {
                         console.error('Rollback Case A: Error synchronizing reprocann to socios table:', sUpdErr);
-                        // Compensating rollback on documentos_socio
                         await supabaseAdmin
                             .from('documentos_socio')
                             .update(previousSnapshot)
@@ -284,23 +289,6 @@ export async function POST(
                 }
             }
         } else {
-            // Case B: Insert new document (or new version superseding previous)
-            const newVersion = existingDoc ? (existingDoc.version || 1) + 1 : 1;
-            const supersedesId = existingDoc ? existingDoc.id : null;
-
-            // 1. If an active version exists, archive it first (required by unique constraint idx_documentos_socio_unique_current)
-            if (existingDoc) {
-                const { error: archErr } = await supabaseAdmin
-                    .from('documentos_socio')
-                    .update({ is_current: false, updated_at: now })
-                    .eq('id', existingDoc.id);
-
-                if (archErr) {
-                    console.error('Error archiving previous document version:', archErr);
-                    return NextResponse.json({ error: 'Error al archivar versión anterior: ' + archErr.message }, { status: 500 });
-                }
-            }
-
             const insertObs = (verificacion_obs !== undefined ? verificacion_obs : observaciones);
             const insertPayload: any = {
                 socio_id: id,
@@ -312,10 +300,9 @@ export async function POST(
                 fecha_vencimiento: fecha_vencimiento || null,
                 uploaded_by: isStaff ? 'admin' : 'socio_web',
                 is_current: true,
-                version: newVersion,
-                supersedes_document_id: supersedesId,
-                created_at: now,
-                updated_at: now
+                version: 1,
+                supersedes_document_id: null,
+                created_at: now
             };
 
             if (isStaff && verificacion_estado && verificacion_estado !== 'pendiente') {
@@ -323,27 +310,43 @@ export async function POST(
                 insertPayload.verificado_por = caller.email || caller.id;
             }
 
-            // 2. Insert new version
-            const { data: inserted, error: insErr } = await supabaseAdmin
+            let { data: inserted, error: insErr } = await supabaseAdmin
                 .from('documentos_socio')
                 .insert(insertPayload)
                 .select()
                 .single();
 
+            // Concurrency / retry safety on unique (socio_id, tipo)
+            if (insErr?.code === '23505') {
+                const { data: raced } = await supabaseAdmin
+                    .from('documentos_socio')
+                    .select('id, version')
+                    .eq('socio_id', id)
+                    .eq('tipo', cleanTipo)
+                    .maybeSingle();
+                if (raced) {
+                    const retryPayload = { ...insertPayload, version: (raced.version || 1) + 1 };
+                    delete retryPayload.created_at;
+                    delete retryPayload.socio_id;
+                    delete retryPayload.tipo;
+                    const retryRes = await supabaseAdmin
+                        .from('documentos_socio')
+                        .update(retryPayload)
+                        .eq('id', raced.id)
+                        .select()
+                        .single();
+                    inserted = retryRes.data;
+                    insErr = retryRes.error;
+                }
+            }
+
             if (insErr) {
                 console.error('Error inserting documento_socio:', insErr);
-                // Compensating rollback: restore previous version as current
-                if (existingDoc) {
-                    await supabaseAdmin
-                        .from('documentos_socio')
-                        .update({ is_current: true })
-                        .eq('id', existingDoc.id);
-                }
                 return NextResponse.json({ error: insErr.message }, { status: 500 });
             }
             resultDoc = inserted;
 
-            // 3. Synchronize with public.socios table (with compensating rollback)
+            // Synchronize with public.socios table (with compensating rollback)
             if (cleanTipo === 'reprocann') {
                 const socioUpdates: any = {
                     updated_at: now
@@ -366,14 +369,7 @@ export async function POST(
 
                     if (sUpdErr) {
                         console.error('Rollback Case B: Error synchronizing reprocann to socios table:', sUpdErr);
-                        // Compensating rollback: delete newly inserted row and re-activate existingDoc
                         await supabaseAdmin.from('documentos_socio').delete().eq('id', inserted.id);
-                        if (existingDoc) {
-                            await supabaseAdmin
-                                .from('documentos_socio')
-                                .update({ is_current: true })
-                                .eq('id', existingDoc.id);
-                        }
                         return NextResponse.json({ error: 'Fallo al sincronizar datos del socio. Operación revertida.' }, { status: 500 });
                     }
                 }

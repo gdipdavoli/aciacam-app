@@ -222,13 +222,12 @@ export const upsertDocumentoSocio = async (
   }
 
   // Fallback for Node scripts / server-side execution with client
-  // Check if current document exists
+  // Check existing document for (socio_id, tipo) respecting documentos_socio_unique_socio_tipo
   const { data: existingDoc } = await supabase
     .from('documentos_socio')
     .select('id, version')
     .eq('socio_id', socioId)
     .eq('tipo', cleanTipo)
-    .eq('is_current', true)
     .maybeSingle();
 
   if (existingDoc) {
@@ -237,7 +236,8 @@ export const upsertDocumentoSocio = async (
       .update({
         ...updates,
         tipo: cleanTipo,
-        updated_at: new Date().toISOString()
+        is_current: true,
+        version: updates.archivo_path ? (existingDoc.version || 1) + 1 : (existingDoc.version || 1)
       })
       .eq('id', existingDoc.id)
       .select()

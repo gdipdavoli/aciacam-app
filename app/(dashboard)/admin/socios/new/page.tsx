@@ -11,6 +11,12 @@ import {
     getSanLuisCivilToday
 } from '@/app/lib/date-format';
 import {
+    DOC_TYPE_LABELS,
+    SELECTABLE_DOC_TYPES,
+    suggestDocTypeFromFilename,
+    validateAttachedDocsClassification
+} from '@/helpers/docClassificationHelpers';
+import {
     UnifiedDocumentExtraction,
     ConsolidatedDocumentResult,
     IdentityComparisonResult,
@@ -264,7 +270,7 @@ export default function NewSocioWizardPage() {
     const handleClearDraft = () => handleStartNewAlta(false);
 
     // Subida y procesamiento de documentos (Paso 1)
-    const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>, defaultTipo = 'reprocann') => {
+    const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const files = e.target.files;
         if (!files || files.length === 0) return;
 
@@ -273,14 +279,7 @@ export default function NewSocioWizardPage() {
         for (let i = 0; i < files.length; i++) {
             const file = files[i];
             const docId = `doc_${Date.now()}_${i}`;
-
-            // Determinar tipo tentativo según nombre
-            let tipo = defaultTipo;
-            const fnLower = file.name.toLowerCase();
-            if (fnLower.includes('consentimiento')) tipo = 'consentimiento';
-            else if (fnLower.includes('tramite') || fnLower.includes('constancia')) tipo = 'constancia_tramite';
-            else if (fnLower.includes('dni')) tipo = 'dni';
-            else if (fnLower.includes('declaracion')) tipo = 'declaracion_jurada';
+            const tipo = suggestDocTypeFromFilename(file.name);
 
             newDocs.push({
                 id: docId,
@@ -558,8 +557,14 @@ export default function NewSocioWizardPage() {
         const today = getSanLuisCivilToday();
         const todayStr = `${today.year}-${String(today.month).padStart(2, '0')}-${String(today.day).padStart(2, '0')}`;
 
-        // Paso 1 y Paso 2 no bloquean: siempre se puede continuar
-        if (step === 3) {
+        const docClassificationCheck = validateAttachedDocsClassification(attachedDocs);
+
+        if (step === 1) {
+            if (attachedDocs.length > 0 && !docClassificationCheck.ok) {
+                setValidationError(docClassificationCheck.error || 'Revisá la clasificación de los documentos adjuntos.');
+                return false;
+            }
+        } else if (step === 3) {
             // Validación de datos personales
             if (!formData.nombre.trim()) { setValidationError("El nombre es obligatorio"); return false; }
             if (!formData.apellido.trim()) { setValidationError("El apellido es obligatorio"); return false; }
@@ -614,6 +619,10 @@ export default function NewSocioWizardPage() {
                 }
             }
         } else if (step === 4) {
+            if (attachedDocs.length > 0 && !docClassificationCheck.ok) {
+                setValidationError(docClassificationCheck.error || 'Revisá la clasificación de los documentos adjuntos.');
+                return false;
+            }
             // Cada documento adjunto debe contar con una decisión explícita (Aprobar, Dejar Pendiente, Rechazar)
             for (const doc of attachedDocs) {
                 if (!doc.verificacionEstado) {
@@ -644,7 +653,7 @@ export default function NewSocioWizardPage() {
 
     // Envío atómico del alta con documentos aprobados de inmediato
     const handleSubmit = async (shouldInvite = false, asDraft = false) => {
-        if (!validateStep(3) || !validateStep(4)) {
+        if (!validateStep(1) || !validateStep(3) || !validateStep(4)) {
             return;
         }
 
@@ -1050,7 +1059,7 @@ export default function NewSocioWizardPage() {
                                     type="file"
                                     multiple
                                     accept=".pdf,image/jpeg,image/png,image/webp"
-                                    onChange={(e) => handleFileSelect(e, 'reprocann')}
+                                    onChange={(e) => handleFileSelect(e)}
                                     style={{ display: 'none' }}
                                 />
                             </label>
@@ -1073,32 +1082,57 @@ export default function NewSocioWizardPage() {
                                         display: 'flex',
                                         alignItems: 'center',
                                         justifyContent: 'space-between',
+                                        gap: '0.75rem',
+                                        flexWrap: 'wrap',
                                         padding: '0.75rem 1rem',
                                         borderRadius: 'var(--radius)',
-                                        border: '1px solid hsl(var(--border))',
+                                        border: doc.tipo === 'sin_clasificar' ? '1px solid #f59e0b' : '1px solid hsl(var(--border))',
                                         backgroundColor: 'hsl(var(--card))'
                                     }}>
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                                            <FileText size={20} style={{ color: 'hsl(var(--primary))' }} />
-                                            <div>
-                                                <p style={{ fontWeight: 600, fontSize: '0.9rem' }}>{doc.file.name}</p>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', minWidth: 0, flex: 1 }}>
+                                            <FileText size={20} style={{ color: 'hsl(var(--primary))', flexShrink: 0 }} />
+                                            <div style={{ minWidth: 0 }}>
+                                                <p style={{ fontWeight: 600, fontSize: '0.9rem', overflow: 'hidden', textOverflow: 'ellipsis' }}>{doc.file.name}</p>
                                                 <p style={{ color: 'hsl(var(--muted-foreground))', fontSize: '0.75rem' }}>
-                                                    {(doc.file.size / 1024).toFixed(1)} KB • Tipo: {doc.tipo}
+                                                    {(doc.file.size / 1024).toFixed(1)} KB • Sugerencia: {DOC_TYPE_LABELS[doc.tipo] || doc.tipo}
                                                 </p>
                                             </div>
                                         </div>
-                                        <button
-                                            type="button"
-                                            onClick={() => handleRemoveDoc(doc.id)}
-                                            style={{
-                                                background: 'none',
-                                                border: 'none',
-                                                color: 'hsl(var(--destructive))',
-                                                cursor: 'pointer'
-                                            }}
-                                        >
-                                            <Trash2 size={16} />
-                                        </button>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                                            <select
+                                                aria-label={`Tipo documental de ${doc.file.name}`}
+                                                value={doc.tipo}
+                                                onChange={(e) => {
+                                                    const newTipo = e.target.value;
+                                                    setAttachedDocs(prev => prev.map(d => d.id === doc.id ? { ...d, tipo: newTipo } : d));
+                                                    setValidationError(null);
+                                                }}
+                                                style={{
+                                                    padding: '0.4rem 0.6rem',
+                                                    borderRadius: 'var(--radius)',
+                                                    border: doc.tipo === 'sin_clasificar' ? '1px solid #d97706' : '1px solid hsl(var(--border))',
+                                                    backgroundColor: 'hsl(var(--background))',
+                                                    color: 'hsl(var(--foreground))',
+                                                    fontSize: '0.8rem'
+                                                }}
+                                            >
+                                                {SELECTABLE_DOC_TYPES.map(t => (
+                                                    <option key={t} value={t}>{DOC_TYPE_LABELS[t]}</option>
+                                                ))}
+                                            </select>
+                                            <button
+                                                type="button"
+                                                onClick={() => handleRemoveDoc(doc.id)}
+                                                style={{
+                                                    background: 'none',
+                                                    border: 'none',
+                                                    color: 'hsl(var(--destructive))',
+                                                    cursor: 'pointer'
+                                                }}
+                                            >
+                                                <Trash2 size={16} />
+                                            </button>
+                                        </div>
                                     </div>
                                 ))}
                             </div>
@@ -2024,9 +2058,31 @@ export default function NewSocioWizardPage() {
                                                 <FileCheck size={24} style={{ color: doc.verificacionEstado === 'aprobado' ? 'hsl(var(--success, 142 76% 36%))' : 'hsl(var(--primary))' }} />
                                                 <div>
                                                     <p style={{ fontWeight: 600, fontSize: '0.95rem' }}>{doc.file.name}</p>
-                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginTop: '0.2rem' }}>
+                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginTop: '0.2rem', flexWrap: 'wrap' }}>
+                                                        <select
+                                                            aria-label={`Corregir tipo de ${doc.file.name}`}
+                                                            value={doc.tipo}
+                                                            onChange={(e) => {
+                                                                const newTipo = e.target.value;
+                                                                setAttachedDocs(prev => prev.map((d, i) => i === idx ? { ...d, tipo: newTipo } : d));
+                                                                setValidationError(null);
+                                                            }}
+                                                            style={{
+                                                                padding: '0.25rem 0.5rem',
+                                                                borderRadius: 'var(--radius)',
+                                                                border: doc.tipo === 'sin_clasificar' ? '1px solid #d97706' : '1px solid hsl(var(--border))',
+                                                                backgroundColor: 'hsl(var(--background))',
+                                                                color: 'hsl(var(--foreground))',
+                                                                fontSize: '0.78rem',
+                                                                fontWeight: 600
+                                                            }}
+                                                        >
+                                                            {SELECTABLE_DOC_TYPES.map(t => (
+                                                                <option key={t} value={t}>{DOC_TYPE_LABELS[t]}</option>
+                                                            ))}
+                                                        </select>
                                                         <span style={{ fontSize: '0.8rem', color: 'hsl(var(--muted-foreground))' }}>
-                                                            Tipo: <strong>{doc.tipo}</strong> • {(doc.file.size / 1024).toFixed(1)} KB
+                                                            • {(doc.file.size / 1024).toFixed(1)} KB
                                                         </span>
                                                         <span style={{
                                                             fontSize: '0.75rem',

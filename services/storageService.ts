@@ -16,7 +16,8 @@ export const StorageService = {
         fechaVencimiento,
         numeroTramite,
         verificacionEstado,
-        verificacionObs
+        verificacionObs,
+        storageOnly
     }: { 
         socioId: string;
         docType: string;
@@ -26,6 +27,7 @@ export const StorageService = {
         numeroTramite?: string;
         verificacionEstado?: string;
         verificacionObs?: string;
+        storageOnly?: boolean;
     }): Promise<{ path: string }> => {
         // Validation moved to API but kept here for immediate feedback if needed, 
         // though strictly the API handles the 'real' upload.
@@ -42,6 +44,7 @@ export const StorageService = {
         if (numeroTramite) formData.append('numeroTramite', numeroTramite);
         if (verificacionEstado) formData.append('verificacionEstado', verificacionEstado);
         if (verificacionObs) formData.append('verificacionObs', verificacionObs);
+        if (storageOnly) formData.append('storageOnly', 'true');
 
         // Include Authorization header and credentials
         const headers: Record<string, string> = {};

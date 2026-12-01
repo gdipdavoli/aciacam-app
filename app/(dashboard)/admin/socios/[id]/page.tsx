@@ -1395,7 +1395,8 @@ export default function SocioDetailsPage() {
                 const uploadResult = await StorageService.uploadSocioDocument({
                     socioId: socio.id,
                     file: file,
-                    docType: editingDocKey as string
+                    docType: String(tipo),
+                    storageOnly: true
                 });
                 newPath = uploadResult.path;
             }
