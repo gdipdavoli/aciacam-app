@@ -206,7 +206,8 @@ export default function NewSocioWizardPage() {
                                         return;
                                     }
                                     const data = await res.json();
-                                    const serverTipos = new Set((data?.documents || []).filter((d: any) => d?.archivo_path).map((d: any) => d.tipo));
+                                    const docsList = Array.isArray(data) ? data : (data?.documents || []);
+                                    const serverTipos = new Set(docsList.filter((d: any) => d?.archivo_path).map((d: any) => d.tipo));
                                     const remaining = (parsed.pendingTipos as string[]).filter(t => !serverTipos.has(t));
                                     if (remaining.length === 0) {
                                         localStorage.removeItem(partialKey);
