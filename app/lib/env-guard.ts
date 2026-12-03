@@ -46,13 +46,17 @@ export function validateEnvironmentOrThrow(): EnvValidationResult {
 
   let keyRef: string | null = null;
   if (serviceRoleKey) {
-    const jwt = parseJwtPayload(serviceRoleKey);
-    if (!jwt) {
-      throw new Error('ABORTAR: SUPABASE_SERVICE_ROLE_KEY es opaca, malformada o no posee un formato JWT estándar.');
-    }
-    keyRef = jwt.ref || (jwt.iss && typeof jwt.iss === 'string' ? jwt.iss.split('/')[3] : null);
-    if (!keyRef) {
-      throw new Error('ABORTAR: No se pudo extraer el claim project_ref de la llave SUPABASE_SERVICE_ROLE_KEY.');
+    const cleanKey = serviceRoleKey.trim();
+    const isSupabaseOpaqueSecret = /^sb_secret_[A-Za-z0-9_-]{20,}$/.test(cleanKey);
+    if (!isSupabaseOpaqueSecret) {
+      const jwt = parseJwtPayload(cleanKey);
+      if (!jwt) {
+        throw new Error('ABORTAR: SUPABASE_SERVICE_ROLE_KEY es opaca, malformada o no posee un formato JWT estándar.');
+      }
+      keyRef = jwt.ref || (jwt.iss && typeof jwt.iss === 'string' ? jwt.iss.split('/')[3] : null);
+      if (!keyRef) {
+        throw new Error('ABORTAR: No se pudo extraer el claim project_ref de la llave SUPABASE_SERVICE_ROLE_KEY.');
+      }
     }
   }
 
