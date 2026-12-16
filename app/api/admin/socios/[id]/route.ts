@@ -82,18 +82,51 @@ export async function PATCH(
         if (access.response) return access.response;
 
         const body = await request.json();
+
+        const { data: currentRow, error: currentErr } = await supabaseAdmin
+            .from('socios')
+            .select(ALLOWED_SOCIO_COLUMNS)
+            .eq('id', id)
+            .maybeSingle();
+
+        if (currentErr) {
+            return NextResponse.json({ error: currentErr.message }, { status: 500 });
+        }
+        if (!currentRow) {
+            return NextResponse.json({ error: 'Socio no encontrado' }, { status: 404 });
+        }
+
+        if (body.expected_updated_at !== undefined && body.expected_updated_at !== null && currentRow.updated_at !== body.expected_updated_at) {
+            return NextResponse.json(
+                { error: 'La ficha fue modificada por otro operador. Recargá la página antes de guardar.' },
+                { status: 409 }
+            );
+        }
+
         const allowedUpdates: any = {};
 
-        if (body.nombre !== undefined) allowedUpdates.nombre = String(body.nombre).trim();
-        if (body.apellido !== undefined) allowedUpdates.apellido = String(body.apellido).trim();
-        if (body.dni !== undefined) allowedUpdates.dni = String(body.dni).trim();
-        if (body.telefono !== undefined) allowedUpdates.telefono = String(body.telefono).trim();
-        if (body.email !== undefined) allowedUpdates.email = String(body.email).trim().toLowerCase();
+        if (body.nombre !== undefined) allowedUpdates.nombre = String(body.nombre ?? '').trim();
+        if (body.apellido !== undefined) allowedUpdates.apellido = String(body.apellido ?? '').trim();
+        if (body.dni !== undefined) allowedUpdates.dni = String(body.dni ?? '').trim();
+        if (body.telefono !== undefined) allowedUpdates.telefono = String(body.telefono ?? '').trim();
+        if (body.email !== undefined) allowedUpdates.email = String(body.email ?? '').trim().toLowerCase();
         if (body.domicilio !== undefined || body.direccion !== undefined) {
-            allowedUpdates.domicilio = String(body.domicilio || body.direccion).trim();
+            const rawDom = body.domicilio !== undefined ? body.domicilio : body.direccion;
+            allowedUpdates.domicilio = rawDom ? String(rawDom).trim() : null;
         }
-        if (body.localidad !== undefined) allowedUpdates.localidad = String(body.localidad).trim();
+        if (body.localidad !== undefined) allowedUpdates.localidad = body.localidad ? String(body.localidad).trim() : null;
         if (body.envios_habilitados !== undefined) allowedUpdates.envios_habilitados = Boolean(body.envios_habilitados);
+
+        if (body.bloqueado !== undefined) {
+            if (typeof body.bloqueado !== 'boolean') {
+                return NextResponse.json({ error: 'Valor inválido para bloqueo preventivo' }, { status: 400 });
+            }
+            allowedUpdates.bloqueado = body.bloqueado;
+        }
+        if (body.motivo_bloqueo !== undefined) {
+            const rawMotivo = body.motivo_bloqueo === null ? '' : String(body.motivo_bloqueo).trim();
+            allowedUpdates.motivo_bloqueo = rawMotivo === '' ? null : rawMotivo;
+        }
 
         if (body.fecha_nacimiento !== undefined || body.fechaNacimiento !== undefined) {
             const rawDate = (body.fecha_nacimiento || body.fechaNacimiento || '').trim();
@@ -120,29 +153,61 @@ export async function PATCH(
         if (body.medico_matricula !== undefined) allowedUpdates.medico_matricula = body.medico_matricula ? String(body.medico_matricula).trim() : null;
         if (body.diagnostico !== undefined) allowedUpdates.diagnostico = body.diagnostico ? String(body.diagnostico).trim() : null;
 
+        if (Object.keys(allowedUpdates).length === 0) {
+            return NextResponse.json({ error: 'No se recibieron campos válidos para actualizar' }, { status: 400 });
+        }
+
         allowedUpdates.updated_at = new Date().toISOString();
 
-        const { data: updated, error } = await supabaseAdmin
+        let updateQuery = supabaseAdmin
             .from('socios')
             .update(allowedUpdates)
-            .eq('id', id)
+            .eq('id', id);
+        if (currentRow.updated_at) {
+            updateQuery = updateQuery.eq('updated_at', currentRow.updated_at);
+        }
+
+        const { data: updated, error } = await updateQuery
             .select(ALLOWED_SOCIO_COLUMNS)
-            .single();
+            .maybeSingle();
 
         if (error) {
             return NextResponse.json({ error: error.message }, { status: 500 });
         }
+        if (!updated) {
+            return NextResponse.json(
+                { error: 'Conflicto de concurrencia o socio inexistente: no se aplicaron cambios.' },
+                { status: 409 }
+            );
+        }
+        if (allowedUpdates.bloqueado !== undefined && updated.bloqueado !== allowedUpdates.bloqueado) {
+            return NextResponse.json(
+                { error: 'No se pudo confirmar la persistencia del bloqueo preventivo.' },
+                { status: 409 }
+            );
+        }
 
-        // Audit log de actualización administrativa
+        const previousValues: Record<string, any> = {};
+        const newValues: Record<string, any> = {};
+        for (const k of Object.keys(allowedUpdates)) {
+            if (k === 'updated_at') continue;
+            previousValues[k] = (currentRow as any)[k] ?? null;
+            newValues[k] = (updated as any)[k] ?? null;
+        }
+        const blockChanged = allowedUpdates.bloqueado !== undefined && allowedUpdates.bloqueado !== currentRow.bloqueado;
+
+        // Audit log de actualización administrativa (preserva valores anterior y posterior)
         try {
             await supabaseAdmin.from('audit_logs').insert({
                 user_id: access.user!.id,
-                action: 'SOCIO_UPDATED',
+                action: blockChanged ? (updated.bloqueado ? 'SOCIO_BLOCKED' : 'SOCIO_UNBLOCKED') : 'SOCIO_UPDATED',
                 entity_type: 'socios',
                 entity_id: id,
                 details: {
                     updated_by: access.user!.email || access.user!.id,
-                    updated_fields: Object.keys(allowedUpdates)
+                    updated_fields: Object.keys(allowedUpdates),
+                    previous_values: previousValues,
+                    new_values: newValues,
                 }
             });
         } catch (auditErr) {

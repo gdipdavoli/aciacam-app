@@ -131,6 +131,7 @@ const mapSocioFromDB = (row: any): Socio => {
         onboarding_completed_at: row.onboarding_completed_at,
         bloqueado: row.bloqueado,
         motivo_bloqueo: row.motivo_bloqueo,
+        updated_at: row.updated_at,
         last_sign_in_at: row.last_sign_in_at
     };
 };
@@ -1413,44 +1414,56 @@ export const StoreService = {
         return mapSocioFromDB(data);
     },
 
-    updateSocio: async (id: string, updates: Partial<Socio>): Promise<void> => {
+    updateSocio: async (id: string, updates: Partial<Socio>): Promise<Socio | void> => {
         // If in browser, use authenticated BFF endpoint
         if (typeof window !== 'undefined') {
             const { data: { session } } = await supabase.auth.getSession();
             const headers: Record<string, string> = { 'Content-Type': 'application/json' };
             if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
 
+            const payload: Record<string, any> = {
+                nombre: updates.nombre,
+                apellido: updates.apellido,
+                dni: updates.dni,
+                telefono: updates.telefono,
+                email: updates.email,
+                localidad: updates.localidad,
+                domicilio: updates.direccion,
+                fecha_nacimiento: updates.fechaNacimiento,
+                envios_habilitados: updates.envios_habilitados,
+                rol: updates.rol,
+                status: updates.status,
+                reprocann_num_tramite: updates.reprocann?.numeroTramite,
+                reprocann_fecha_alta: updates.reprocann?.fechaAlta,
+                reprocann_fecha_vencimiento: updates.reprocann?.fechaVencimiento,
+                reprocann_tipo: (updates.reprocann as any)?.tipo,
+                medico_nombre: updates.medicoNombre,
+                medico_matricula: updates.medicoMatricula,
+                diagnostico: updates.diagnosticoPrincipal,
+            };
+            if (updates.bloqueado !== undefined) payload.bloqueado = updates.bloqueado;
+            if (updates.motivo_bloqueo !== undefined) payload.motivo_bloqueo = updates.motivo_bloqueo;
+            if ((updates as any).updated_at !== undefined) payload.expected_updated_at = (updates as any).updated_at;
+
             const res = await fetch(`/api/admin/socios/${id}`, {
                 method: 'PATCH',
                 headers,
                 credentials: 'include',
-                body: JSON.stringify({
-                    nombre: updates.nombre,
-                    apellido: updates.apellido,
-                    dni: updates.dni,
-                    telefono: updates.telefono,
-                    email: updates.email,
-                    localidad: updates.localidad,
-                    domicilio: updates.direccion,
-                    fecha_nacimiento: updates.fechaNacimiento,
-                    envios_habilitados: updates.envios_habilitados,
-                    rol: updates.rol,
-                    status: updates.status,
-                    reprocann_num_tramite: updates.reprocann?.numeroTramite,
-                    reprocann_fecha_alta: updates.reprocann?.fechaAlta,
-                    reprocann_fecha_vencimiento: updates.reprocann?.fechaVencimiento,
-                    reprocann_tipo: (updates.reprocann as any)?.tipo,
-                    medico_nombre: updates.medicoNombre,
-                    medico_matricula: updates.medicoMatricula,
-                    diagnostico: updates.diagnosticoPrincipal,
-                })
+                body: JSON.stringify(payload)
             });
 
             if (!res.ok) {
                 const err = await res.json().catch(() => ({ error: 'Error al actualizar socio' }));
                 throw new Error(err.error || 'Error al actualizar socio');
             }
-            return;
+            const savedRow = await res.json().catch(() => null);
+            if (!savedRow || !savedRow.id) {
+                throw new Error('La respuesta del servidor no confirmó la persistencia de los cambios.');
+            }
+            if (updates.bloqueado !== undefined && Boolean(savedRow.bloqueado) !== Boolean(updates.bloqueado)) {
+                throw new Error('El bloqueo preventivo no quedó persistido en el servidor.');
+            }
+            return mapSocioFromDB(savedRow);
         }
 
         if (!supabase) return;

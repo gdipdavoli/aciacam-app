@@ -1290,14 +1290,25 @@ export default function SocioDetailsPage() {
         if (!socio) return;
         setSaving(true);
         try {
-            await StoreService.updateSocio(socio.id, socio);
-            setOriginalSocio(JSON.parse(JSON.stringify(socio))); // Update snapshot
+            let payload: Partial<Socio> & { updated_at?: string } = socio;
+            if (editingSection === 'admin') {
+                payload = {
+                    envios_habilitados: Boolean(socio.envios_habilitados),
+                    bloqueado: Boolean(socio.bloqueado),
+                    motivo_bloqueo: socio.bloqueado ? (socio.motivo_bloqueo || '') : '',
+                    updated_at: (socio as any).updated_at,
+                };
+            }
+            const savedSocio = await StoreService.updateSocio(socio.id, payload);
+            const nextSocio = savedSocio ? { ...socio, ...savedSocio, documentacion: socio.documentacion } : socio;
+            setSocio(nextSocio);
+            setOriginalSocio(JSON.parse(JSON.stringify(nextSocio))); // Update snapshot
             setEditingSection(null);
             updateUrl({ section: null });
             alert('Cambios guardados correctamente');
-        } catch (error) {
+        } catch (error: any) {
             console.error(error);
-            alert('Error al guardar');
+            alert(error?.message || 'Error al guardar');
         } finally {
             setSaving(false);
         }

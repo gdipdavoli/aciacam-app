@@ -93,6 +93,7 @@ export interface Socio {
     // Safety & Compliance
     bloqueado?: boolean;
     motivo_bloqueo?: string;
+    updated_at?: string;
     
     // Activity
     last_sign_in_at?: string;
