@@ -56,6 +56,11 @@ export interface Socio {
     activo?: boolean;
     envios_habilitados?: boolean;
     idempotencyKey?: string;
+    limite_mensual_modo?: 'general' | 'individual' | null;
+    limite_mensual_gramos?: number | null;
+    limite_mensual_motivo?: string | null;
+    limite_mensual_actualizado_at?: string | null;
+    limite_mensual_actualizado_por?: string | null;
 
     // Location
     direccion?: string; // Domicilio

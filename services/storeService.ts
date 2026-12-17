@@ -48,6 +48,13 @@ const mapSocioFromDB = (row: any): Socio => {
         activo: true, // Force active for now manually or derived
         envios_habilitados: row.envios_habilitados || false,
 
+        // MEJ-06: Límite mensual individual de dispensación
+        limite_mensual_modo: row.limite_mensual_modo ?? null,
+        limite_mensual_gramos: row.limite_mensual_gramos !== undefined && row.limite_mensual_gramos !== null ? Number(row.limite_mensual_gramos) : null,
+        limite_mensual_motivo: row.limite_mensual_motivo ?? null,
+        limite_mensual_actualizado_at: row.limite_mensual_actualizado_at ?? null,
+        limite_mensual_actualizado_por: row.limite_mensual_actualizado_por ?? null,
+
         // Location
         localidad: row.localidad,
         direccion: row.domicilio,
