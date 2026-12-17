@@ -7,6 +7,10 @@ import {
     extractOrderDispensationUnits,
     toSanLuisCivilDate,
 } from '@/app/lib/monthly-dispensation';
+import {
+    computeAnnualComparisonStats,
+    resolveStatisticalDispensationDate,
+} from '@/app/lib/stats-dispensation';
 import { useAuth } from '@/context/AuthContext';
 import { useRouter } from 'next/navigation';
 import { 
@@ -117,14 +121,23 @@ export default function EstadisticasPage() {
             DELIVERED_DISPENSATION_STATUSES.has(String(p.estado || '').toLowerCase())
         );
 
-        const missingEffectiveDateCount = deliveredOrdersAll.filter(
-            (p: any) => !toSanLuisCivilDate(p.fecha_entrega_efectiva)
-        ).length;
+        let effectiveCount = 0;
+        let historicalEstimatedCount = 0;
+        let anomalyMissingEffectiveCount = 0;
+        let indeterminateCount = 0;
 
-        // Solo entregas efectivas con fecha_entrega_efectiva en zona America/Argentina/San_Luis
+        for (const p of deliveredOrdersAll) {
+            const res = resolveStatisticalDispensationDate(p);
+            if (res.source === 'effective') effectiveCount++;
+            else if (res.source === 'historical_created' || res.source === 'audit') historicalEstimatedCount++;
+            else if (res.source === 'anomaly_missing_effective') anomalyMissingEffectiveCount++;
+            else indeterminateCount++;
+        }
+
+        // Entregas efectivas usando fecha estadística (fecha_entrega_efectiva -> auditoría -> creación previa al 20/11/2026)
         const currentRangePedidos = deliveredOrdersAll.filter((p: any) => {
-            const effDate = toSanLuisCivilDate(p.fecha_entrega_efectiva);
-            return Boolean(effDate && effDate >= startStr && effDate <= endStr);
+            const statDate = resolveStatisticalDispensationDate(p).date;
+            return Boolean(statDate && statDate >= startStr && statDate <= endStr);
         });
 
         const filterPagosByRange = (items: any[], sStr: string, eStr: string) =>
@@ -141,8 +154,8 @@ export default function EstadisticasPage() {
         const prevEndStr = toSanLuisCivilDate(new Date(startDate.getTime() - 1000)) || startStr;
 
         const lastRangePedidos = deliveredOrdersAll.filter((p: any) => {
-            const effDate = toSanLuisCivilDate(p.fecha_entrega_efectiva);
-            return Boolean(effDate && effDate >= prevStartStr && effDate <= prevEndStr);
+            const statDate = resolveStatisticalDispensationDate(p).date;
+            return Boolean(statDate && statDate >= prevStartStr && statDate <= prevEndStr);
         });
         const lastRangePagos = filterPagosByRange(data.pagos, prevStartStr, prevEndStr);
 
@@ -178,7 +191,7 @@ export default function EstadisticasPage() {
             for (let d = new Date(startDate); d <= endDate; d.setDate(d.getDate() + 1)) {
                 const dayStr = toSanLuisCivilDate(d) || d.toISOString().split('T')[0];
                 const dayGrams = currentRangePedidos
-                    .filter(p => toSanLuisCivilDate(p.fecha_entrega_efectiva) === dayStr)
+                    .filter(p => resolveStatisticalDispensationDate(p).date === dayStr)
                     .reduce((acc, p) => acc + extractOrderDispensationUnits(p.items, productsById).flowerGrams, 0);
                 
                 chartData.push({ name: dayStr.slice(8, 10) + '/' + dayStr.slice(5, 7), actual: Number(dayGrams.toFixed(2)) });
@@ -186,13 +199,13 @@ export default function EstadisticasPage() {
         } else {
             const months: Record<string, number> = {};
             currentRangePedidos.forEach(p => {
-                const effDate = toSanLuisCivilDate(p.fecha_entrega_efectiva);
-                if (!effDate) return;
-                const m = effDate.slice(0, 7);
+                const statDate = resolveStatisticalDispensationDate(p).date;
+                if (!statDate) return;
+                const m = statDate.slice(0, 7);
                 const g = extractOrderDispensationUnits(p.items, productsById).flowerGrams;
                 months[m] = Number(((months[m] || 0) + g).toFixed(2));
             });
-            Object.entries(months).forEach(([name, actual]) => chartData.push({ name, actual }));
+            Object.entries(months).sort(([a], [b]) => a.localeCompare(b)).forEach(([name, actual]) => chartData.push({ name, actual }));
         }
 
         // Variedades dispensadas (solo flores en gramos; aceites/goteros excluidos de gramos)
@@ -269,7 +282,10 @@ export default function EstadisticasPage() {
             totalGrams,
             prevTotalGrams,
             totalGoteros,
-            missingEffectiveDateCount,
+            effectiveCount,
+            historicalEstimatedCount,
+            anomalyMissingEffectiveCount,
+            indeterminateCount,
             gramsVariation: getVariation(totalGrams, prevTotalGrams),
             currentSociosCount,
             lastSociosCount,
@@ -370,14 +386,18 @@ export default function EstadisticasPage() {
                 />
             </div>
 
-            {stats.missingEffectiveDateCount > 0 && (
-                <div className="bg-amber-50 dark:bg-amber-950/20 border border-amber-300 dark:border-amber-800 rounded-2xl p-4 flex items-start gap-3 text-xs text-amber-900 dark:text-amber-200">
+            {(stats.historicalEstimatedCount > 0 || stats.anomalyMissingEffectiveCount > 0 || stats.indeterminateCount > 0) && (
+                <div className="bg-amber-50/70 dark:bg-amber-950/20 border border-amber-300/80 dark:border-amber-800 rounded-2xl p-4 flex items-start gap-3 text-xs text-amber-900 dark:text-amber-200">
                     <AlertTriangle className="shrink-0 text-amber-600 mt-0.5" size={18} />
-                    <div>
-                        <p className="font-bold">Información histórica parcial por entregas sin fecha efectiva</p>
-                        <p className="mt-0.5">
-                            Se detectaron <strong>{stats.missingEffectiveDateCount}</strong> entregas históricas previas sin fecha efectiva de entrega (<code>fecha_entrega_efectiva</code>).
-                            Estos totales reflejan exclusivamente entregas con fecha efectiva verificable en zona San Luis, sin imputar fechas ni estimaciones.
+                    <div className="space-y-1">
+                        <p>
+                            Las estadísticas históricas anteriores al 20/11/2026 pueden utilizar la fecha de creación del pedido cuando no existe una fecha efectiva de entrega registrada.
+                        </p>
+                        <p className="text-[11px] opacity-85">
+                            Con fecha efectiva verificada: <strong>{stats.effectiveCount}</strong> · Con fecha histórica estimada: <strong>{stats.historicalEstimatedCount}</strong>
+                            {(stats.anomalyMissingEffectiveCount > 0 || stats.indeterminateCount > 0) && (
+                                <> · Sin fecha determinable / anomalías: <strong>{stats.anomalyMissingEffectiveCount + stats.indeterminateCount}</strong></>
+                            )}
                         </p>
                     </div>
                 </div>
@@ -687,16 +707,16 @@ function AnnualDispensationChart({ data }: { data: { pedidos: any[], productos: 
         yearsSet.add(currentYear - 1);
 
         data.pedidos.forEach(p => {
-            const effDate = toSanLuisCivilDate(p.fecha_entrega_efectiva);
-            if (effDate) {
-                yearsSet.add(Number(effDate.slice(0, 4)));
+            const statDate = resolveStatisticalDispensationDate(p).date;
+            if (statDate) {
+                yearsSet.add(Number(statDate.slice(0, 4)));
             }
         });
 
         data.pagos.forEach(p => {
-            const date = new Date(p.fecha);
-            if (!isNaN(date.getTime())) {
-                yearsSet.add(date.getFullYear());
+            const d = toSanLuisCivilDate(p.fecha || p.created_at);
+            if (d) {
+                yearsSet.add(Number(d.slice(0, 4)));
             }
         });
 
@@ -711,136 +731,32 @@ function AnnualDispensationChart({ data }: { data: { pedidos: any[], productos: 
         'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'
     ];
 
-    // Procesar los 12 meses para el año seleccionado y año comparativo
-    const annualData = useMemo(() => {
-        const months = Array.from({ length: 12 }, (_, i) => ({
-            monthIndex: i,
-            monthShort: monthNamesShort[i],
-            monthFull: monthNamesFull[i],
-            selectedVal: 0,
-            compareVal: 0,
-            selectedGrams: 0,
-            compareGrams: 0,
-            selectedAportes: 0,
-            compareAportes: 0,
-            selectedPedidos: 0,
-            comparePedidos: 0,
-            uniqueSociosSelected: new Set<string>(),
-            uniqueSociosCompare: new Set<string>()
-        }));
-
-        const productsById = new Map<string, { tipo?: string; peso_gramos?: number; nombre?: string }>(
-            (data.productos || []).map((pr: any) => [
-                String(pr.id),
-                { tipo: pr.tipo, peso_gramos: pr.peso_gramos, nombre: pr.nombre },
-            ])
-        );
-
-        // Exclusivamente entregas efectivamente realizadas con fecha_entrega_efectiva en San Luis
-        const validPedidos = data.pedidos.filter((p: any) =>
-            DELIVERED_DISPENSATION_STATUSES.has(String(p.estado || '').toLowerCase())
-        );
-
-        validPedidos.forEach((p: any) => {
-            const effDate = toSanLuisCivilDate(p.fecha_entrega_efectiva);
-            if (!effDate) return;
-
-            const y = Number(effDate.slice(0, 4));
-            const m = Number(effDate.slice(5, 7)) - 1;
-
-            if (m < 0 || m > 11) return;
-
-            const grams = extractOrderDispensationUnits(p.items, productsById).flowerGrams;
-
-            if (y === selectedYear) {
-                months[m].selectedGrams += grams;
-                months[m].selectedPedidos += 1;
-                if (p.socioId) months[m].uniqueSociosSelected.add(p.socioId);
-            } else if (y === compareYear) {
-                months[m].compareGrams += grams;
-                months[m].comparePedidos += 1;
-                if (p.socioId) months[m].uniqueSociosCompare.add(p.socioId);
-            }
+    const annualResult = useMemo(() => {
+        return computeAnnualComparisonStats({
+            pedidos: data.pedidos,
+            productos: data.productos,
+            pagos: data.pagos,
+            selectedYear,
+            metric,
+            currentYear,
         });
+    }, [data, selectedYear, metric, currentYear]);
 
-        // Pagos / Aportes
-        data.pagos.forEach(p => {
-            const d = new Date(p.fecha);
-            if (isNaN(d.getTime())) return;
+    const annualData = annualResult.months;
 
-            const y = d.getFullYear();
-            const m = d.getMonth();
-            if (m < 0 || m > 11) return;
-
-            const monto = p.monto || 0;
-            if (y === selectedYear) {
-                months[m].selectedAportes += monto;
-            } else if (y === compareYear) {
-                months[m].compareAportes += monto;
-            }
-        });
-
-        // Formatear según la métrica seleccionada
-        return months.map(m => {
-            let selVal = 0;
-            let compVal = 0;
-
-            if (metric === 'gramos') {
-                selVal = m.selectedGrams;
-                compVal = m.compareGrams;
-            } else if (metric === 'aportes') {
-                selVal = m.selectedAportes;
-                compVal = m.compareAportes;
-            } else {
-                selVal = m.selectedPedidos;
-                compVal = m.comparePedidos;
-            }
-
-            return {
-                name: m.monthShort,
-                monthFull: m.monthFull,
-                valSelected: selVal,
-                valCompare: compVal,
-                gramosSelected: m.selectedGrams,
-                gramosCompare: m.compareGrams,
-                aportesSelected: m.selectedAportes,
-                aportesCompare: m.compareAportes,
-                pedidosSelected: m.selectedPedidos,
-                pedidosCompare: m.comparePedidos,
-                sociosCount: m.uniqueSociosSelected.size
-            };
-        });
-    }, [data, selectedYear, compareYear, metric]);
-
-    // Resumenes Anuales
-    const totals = useMemo(() => {
-        const totalSelected = annualData.reduce((acc, m) => acc + m.valSelected, 0);
-        const totalCompare = annualData.reduce((acc, m) => acc + m.valCompare, 0);
-
-        // Mes Pico
-        let peakMonthObj = annualData[0];
-        annualData.forEach(m => {
-            if (m.valSelected > peakMonthObj.valSelected) {
-                peakMonthObj = m;
-            }
-        });
-
-        // Promedio mensual
-        const currentMonthIdx = selectedYear === currentYear ? new Date().getMonth() + 1 : 12;
-        const avgMonthly = totalSelected / Math.max(1, currentMonthIdx);
-
-        // Crecimiento YoY %
-        const yoyGrowth = totalCompare > 0 ? ((totalSelected - totalCompare) / totalCompare) * 100 : (totalSelected > 0 ? 100 : 0);
-
-        return {
-            totalSelected,
-            totalCompare,
-            avgMonthly,
-            peakMonthName: peakMonthObj.valSelected > 0 ? peakMonthObj.monthFull : 'Sin datos',
-            peakMonthVal: peakMonthObj.valSelected,
-            yoyGrowth
-        };
-    }, [annualData, selectedYear, currentYear]);
+    const totals = useMemo(() => ({
+        totalSelected: annualResult.totalSelected,
+        totalCompare: annualResult.totalCompare,
+        totalAportesPedidosSelected: annualResult.totalAportesPedidosSelected,
+        avgMonthly: annualResult.avgMonthlyActive,
+        activeMonthsCount: annualResult.activeMonthsCount,
+        compareActiveMonthsCount: annualResult.compareActiveMonthsCount,
+        peakMonthName: annualResult.peakMonthName,
+        peakMonthVal: annualResult.peakMonthVal,
+        yoyGrowth: annualResult.yoyGrowth,
+        isPartialYear: annualResult.isPartialYear,
+        isCompareBasePartial: annualResult.isCompareBasePartial,
+    }), [annualResult]);
 
     // Formateador de Tooltip
     const CustomTooltip = ({ active, payload, label }: any) => {
@@ -852,7 +768,7 @@ function AnnualDispensationChart({ data }: { data: { pedidos: any[], productos: 
         const valSel = itemData.valSelected;
         const valComp = itemData.valCompare;
         const diff = valSel - valComp;
-        const diffPct = valComp > 0 ? ((diff / valComp) * 100).toFixed(1) : (valSel > 0 ? '+100' : '0');
+        const diffPct = valComp > 0 ? `${diff >= 0 ? '+' : ''}${((diff / valComp) * 100).toFixed(1)}%` : 'Sin base de comparación';
 
         const unit = metric === 'gramos' ? 'g' : metric === 'aportes' ? '$' : ' dispensas';
         const isFormatMoney = metric === 'aportes';
@@ -884,17 +800,25 @@ function AnnualDispensationChart({ data }: { data: { pedidos: any[], productos: 
                             </div>
                             <div className="flex justify-between items-center pt-1 border-t border-slate-800/60 font-bold">
                                 <span>Variación YoY:</span>
-                                <span className={diff >= 0 ? 'text-green-400' : 'text-red-400'}>
-                                    {diff >= 0 ? '+' : ''}{diffPct}%
+                                <span className={valComp <= 0 ? 'text-slate-400' : diff >= 0 ? 'text-green-400' : 'text-red-400'}>
+                                    {diffPct}
                                 </span>
                             </div>
                         </>
                     )}
 
                     {metric === 'gramos' && (
-                        <div className="text-[10px] text-slate-400 pt-1 flex justify-between">
-                            <span>Socios atendidos:</span>
-                            <span className="text-slate-200 font-bold">{itemData.sociosCount}</span>
+                        <div className="text-[10px] text-slate-400 pt-1 space-y-0.5">
+                            <div className="flex justify-between">
+                                <span>Socios atendidos:</span>
+                                <span className="text-slate-200 font-bold">{itemData.sociosCount}</span>
+                            </div>
+                            {itemData.goterosSelected > 0 && (
+                                <div className="flex justify-between">
+                                    <span>Goteros/aceites:</span>
+                                    <span className="text-slate-200 font-bold">{itemData.goterosSelected} u.</span>
+                                </div>
+                            )}
                         </div>
                     )}
                 </div>
@@ -990,19 +914,29 @@ function AnnualDispensationChart({ data }: { data: { pedidos: any[], productos: 
             {/* Ribbon de Indicadores Anuales Clave (4 Cards de Resumen Anual) */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
                 <div className="bg-primary/5 border border-primary/15 rounded-2xl p-4 flex flex-col justify-between">
-                    <span className="text-[10px] font-black uppercase text-muted-foreground tracking-wider">Total Anual ({selectedYear})</span>
+                    <span className="text-[10px] font-black uppercase text-muted-foreground tracking-wider">
+                        {metric === 'aportes' ? 'Pagos Registrados' : 'Total Anual'} ({selectedYear}){totals.isPartialYear ? ' · Parcial' : ''}
+                    </span>
                     <div className="text-xl sm:text-2xl font-black text-primary mt-1">
                         {metric === 'aportes' ? `$${totals.totalSelected.toLocaleString('es-AR')}` : `${totals.totalSelected}${metric === 'gramos' ? 'g' : ' u.'}`}
                     </div>
-                    <span className="text-[10px] text-muted-foreground font-medium mt-1">Acumulado en los 12 meses</span>
+                    <span className="text-[10px] text-muted-foreground font-medium mt-1">
+                        {metric === 'aportes'
+                            ? `Aportes en pedidos con importe: $${totals.totalAportesPedidosSelected.toLocaleString('es-AR')}`
+                            : totals.isPartialYear
+                              ? 'Período en curso'
+                              : 'Acumulado en los 12 meses'}
+                    </span>
                 </div>
 
                 <div className="bg-muted/40 border border-border/60 rounded-2xl p-4 flex flex-col justify-between">
-                    <span className="text-[10px] font-black uppercase text-muted-foreground tracking-wider">Promedio Mensual</span>
+                    <span className="text-[10px] font-black uppercase text-muted-foreground tracking-wider">Promedio por mes activo</span>
                     <div className="text-xl sm:text-2xl font-black text-foreground mt-1">
                         {metric === 'aportes' ? `$${Math.round(totals.avgMonthly).toLocaleString('es-AR')}` : `${totals.avgMonthly.toFixed(1)}${metric === 'gramos' ? 'g' : ' u.'}`}
                     </div>
-                    <span className="text-[10px] text-muted-foreground font-medium mt-1">Promedio por mes activo</span>
+                    <span className="text-[10px] text-muted-foreground font-medium mt-1">
+                        Sobre {totals.activeMonthsCount} {totals.activeMonthsCount === 1 ? 'mes con actividad' : 'meses con actividad'}
+                    </span>
                 </div>
 
                 <div className="bg-amber-500/5 border border-amber-500/20 rounded-2xl p-4 flex flex-col justify-between">
@@ -1020,11 +954,21 @@ function AnnualDispensationChart({ data }: { data: { pedidos: any[], productos: 
 
                 <div className="bg-muted/40 border border-border/60 rounded-2xl p-4 flex flex-col justify-between">
                     <span className="text-[10px] font-black uppercase text-muted-foreground tracking-wider">Crecimiento Anual (YoY)</span>
-                    <div className={`text-xl sm:text-2xl font-black mt-1 flex items-center gap-1 ${totals.yoyGrowth >= 0 ? 'text-green-600' : 'text-red-600'}`}>
-                        {totals.yoyGrowth >= 0 ? <ArrowUpRight size={20} /> : <ArrowDownRight size={20} />}
-                        {Math.abs(totals.yoyGrowth).toFixed(1)}%
-                    </div>
-                    <span className="text-[10px] text-muted-foreground font-medium mt-1">Variación respecto a {compareYear}</span>
+                    {totals.yoyGrowth === null ? (
+                        <div className="text-sm sm:text-base font-bold text-muted-foreground mt-1">
+                            Sin base de comparación
+                        </div>
+                    ) : (
+                        <div className={`text-xl sm:text-2xl font-black mt-1 flex items-center gap-1 ${totals.yoyGrowth >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                            {totals.yoyGrowth >= 0 ? <ArrowUpRight size={20} /> : <ArrowDownRight size={20} />}
+                            {Math.abs(totals.yoyGrowth).toFixed(1)}%
+                        </div>
+                    )}
+                    <span className="text-[10px] text-muted-foreground font-medium mt-1">
+                        {totals.isCompareBasePartial
+                            ? `Base parcial (${totals.compareActiveMonthsCount} mes en ${compareYear})`
+                            : `Variación respecto a ${compareYear}`}
+                    </span>
                 </div>
             </div>
 

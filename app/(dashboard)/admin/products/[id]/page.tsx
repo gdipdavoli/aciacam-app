@@ -5,7 +5,9 @@ import { useRouter, useParams } from 'next/navigation'; // Correct import for Ap
 import { StoreService } from '@/services/storeService';
 import { Producto } from '@/types';
 import { useAuth } from '@/context/AuthContext';
-import { Upload, X, Save } from 'lucide-react';
+import { Upload, X, Save, AlertTriangle } from 'lucide-react';
+import { validateProductWeight } from '@/app/lib/product-weight-validation';
+import { supabase } from '@/services/supabaseClient';
 
 export default function EditProductPage() {
     const router = useRouter();
@@ -20,6 +22,10 @@ export default function EditProductPage() {
 
     const [formData, setFormData] = useState<Producto | null>(null);
     const [originalStock, setOriginalStock] = useState<number | null>(null);
+    const [originalWeight, setOriginalWeight] = useState<number>(0);
+    const [pendingOrdersCount, setPendingOrdersCount] = useState<number>(0);
+    const [weightChangeType, setWeightChangeType] = useState<'correccion_error' | 'cambio_presentacion'>('correccion_error');
+    const [weightChangeReason, setWeightChangeReason] = useState<string>('');
     const [auditNote, setAuditNote] = useState('');
     const [adjustmentType, setAdjustmentType] = useState<'none' | 'add' | 'subtract'>('none');
     const [adjustmentQty, setAdjustmentQty] = useState<number>(0);
@@ -37,7 +43,16 @@ export default function EditProductPage() {
                     if (p) {
                         setFormData(p);
                         setOriginalStock(p.stockReal ?? p.stockDisponible);
+                        setOriginalWeight(Number(p.peso_gramos ?? 0));
                         if (p.imagen) setPreviewUrl(p.imagen);
+                        supabase.auth.getSession().then(({ data: { session } }) => {
+                            const headers: Record<string, string> = {};
+                            if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
+                            fetch(`/api/admin/products/${id}/weight-audit`, { headers, credentials: 'include' })
+                                .then(r => (r.ok ? r.json() : null))
+                                .then(j => { if (j && typeof j.pendingOrdersCount === 'number') setPendingOrdersCount(j.pendingOrdersCount); })
+                                .catch(() => {});
+                        });
                     } else {
                         alert("Producto no encontrado");
                         router.push('/admin/products');
@@ -66,6 +81,21 @@ export default function EditProductPage() {
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!formData) return;
+        const weightCheck = validateProductWeight({
+            nombre: formData.nombre,
+            tipo: formData.tipo,
+            peso_gramos: formData.peso_gramos,
+        });
+        if (!weightCheck.valid) {
+            alert(weightCheck.error || 'Peso inválido');
+            return;
+        }
+        const nextWeight = Number(formData.peso_gramos || 0);
+        const weightChanged = nextWeight !== originalWeight;
+        if (weightChanged && !weightChangeReason.trim()) {
+            alert('Indicá el motivo de la modificación de peso para registrarlo en auditoría.');
+            return;
+        }
         setSaving(true);
 
         try {
@@ -132,7 +162,24 @@ export default function EditProductPage() {
                 updates.last_audit_note = auditNote;
             }
 
-            await StoreService.updateProduct(formData.id, updates, user!.id);
+            if (weightChanged) {
+                updates.weight_change_type = weightChangeType;
+                updates.weight_change_reason = weightChangeReason.trim();
+            }
+
+            const { data: { session } } = await supabase.auth.getSession();
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
+            const updRes = await fetch(`/api/admin/products/${formData.id}`, {
+                method: 'PATCH',
+                headers,
+                credentials: 'include',
+                body: JSON.stringify(updates),
+            });
+            const updJson = await updRes.json().catch(() => ({}));
+            if (!updRes.ok) {
+                throw new Error(updJson.error || 'Error al actualizar producto');
+            }
 
             router.push('/admin/products');
             router.refresh();
@@ -345,6 +392,51 @@ export default function EditProductPage() {
                                 } as any)
                             }}
                         />
+                        {(() => {
+                            const wc = validateProductWeight({ nombre: formData.nombre, tipo: formData.tipo, peso_gramos: formData.peso_gramos });
+                            const weightChanged = Number(formData.peso_gramos || 0) !== originalWeight;
+                            return (
+                                <div className="space-y-2 mt-2">
+                                    {wc.warning && (
+                                        <p className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded p-2 flex items-start gap-1.5">
+                                            <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                                            <span>{wc.warning}</span>
+                                        </p>
+                                    )}
+                                    {weightChanged && (
+                                        <div className="text-xs bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-800 rounded p-3 space-y-2">
+                                            {pendingOrdersCount > 0 && (
+                                                <p className="text-amber-700 dark:text-amber-300 font-semibold">
+                                                    Advertencia: existen {pendingOrdersCount} pedido(s) pendiente(s) con este producto. Los pedidos ya creados conservan su snapshot histórico.
+                                                </p>
+                                            )}
+                                            <div>
+                                                <label className="block font-semibold mb-1">Tipo de modificación de peso</label>
+                                                <select
+                                                    value={weightChangeType}
+                                                    onChange={e => setWeightChangeType(e.target.value as any)}
+                                                    className="w-full p-1.5 border rounded bg-background text-foreground"
+                                                >
+                                                    <option value="correccion_error">Corrección de error de carga</option>
+                                                    <option value="cambio_presentacion">Cambio de presentación</option>
+                                                </select>
+                                            </div>
+                                            <div>
+                                                <label className="block font-semibold mb-1">Motivo (auditoría obligatoria)</label>
+                                                <input
+                                                    type="text"
+                                                    required
+                                                    value={weightChangeReason}
+                                                    onChange={e => setWeightChangeReason(e.target.value)}
+                                                    placeholder="Ej: Ajuste por error de carga inicial (5g -> 10g)"
+                                                    className="w-full p-1.5 border rounded bg-background text-foreground"
+                                                />
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        })()}
                     </div>
 
                     <div>

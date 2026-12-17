@@ -3,8 +3,10 @@
 import React, { useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { StoreService } from '@/services/storeService';
-import { Upload, X, Save } from 'lucide-react';
+import { Upload, X, Save, AlertTriangle } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
+import { validateProductWeight } from '@/app/lib/product-weight-validation';
+import { supabase } from '@/services/supabaseClient';
 
 export default function NewProductPage() {
     const router = useRouter();
@@ -104,18 +106,39 @@ export default function NewProductPage() {
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!user) return;
+        const weightCheck = validateProductWeight({
+            nombre: formData.nombre,
+            tipo: formData.tipo,
+            peso_gramos: formData.peso_gramos,
+        });
+        if (!weightCheck.valid) {
+            alert(weightCheck.error || 'Peso inválido');
+            return;
+        }
         setLoading(true);
 
         try {
-            const product = await StoreService.addProduct({
-                ...formData,
-                tipo: formData.tipo as any,
-                stockDisponible: Number(formData.stockDisponible),
-                peso_gramos: Number(formData.peso_gramos || 0),
-                aporte_unidad: formData.aporte_unidad !== undefined && formData.aporte_unidad !== ('' as any)
-                    ? Number(formData.aporte_unidad)
-                    : undefined
-            }, user.id);
+            const { data: { session } } = await supabase.auth.getSession();
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
+
+            const createRes = await fetch('/api/admin/products', {
+                method: 'POST',
+                headers,
+                credentials: 'include',
+                body: JSON.stringify({
+                    ...formData,
+                    stockDisponible: Number(formData.stockDisponible),
+                    peso_gramos: Number(formData.peso_gramos || 0),
+                    aporte_unidad: formData.aporte_unidad !== undefined && formData.aporte_unidad !== ('' as any)
+                        ? Number(formData.aporte_unidad)
+                        : undefined,
+                }),
+            });
+            const product = await createRes.json().catch(() => null);
+            if (!createRes.ok || !product?.id) {
+                throw new Error(product?.error || 'Error al crear producto');
+            }
 
             if (imageFile) {
                 const uploadData = new FormData();
@@ -283,6 +306,16 @@ export default function NewProductPage() {
                                 } as any)
                             }}
                         />
+                        {(() => {
+                            const wc = validateProductWeight({ nombre: formData.nombre, tipo: formData.tipo, peso_gramos: formData.peso_gramos });
+                            if (!wc.warning) return null;
+                            return (
+                                <p className="mt-1.5 text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded p-2 flex items-start gap-1.5">
+                                    <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                                    <span>{wc.warning}</span>
+                                </p>
+                            );
+                        })()}
                     </div>
 
                     <div>
