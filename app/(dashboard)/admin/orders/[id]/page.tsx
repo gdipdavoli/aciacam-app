@@ -725,6 +725,14 @@ export default function OrderDetailsPage() {
                 {showPaymentModal && order && (
                     <PaymentRegistrationModal
                         isOpen={showPaymentModal}
+                        orderId={order.id}
+                        targetStatus={pendingStatus === 'retirado' ? 'retirado' : 'entregado'}
+                        onRegularized={() => {
+                            setShowPaymentModal(false);
+                            setPendingStatus(null);
+                            updateUrl({ statusConfirm: null, pendingStatus: null });
+                            router.push('/admin');
+                        }}
                         onClose={() => {
                             setShowPaymentModal(false);
                             setPendingStatus(null);

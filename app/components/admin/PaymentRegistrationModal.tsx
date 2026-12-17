@@ -1,9 +1,20 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { StoreService } from '@/services/storeService';
+import { useAuth } from '@/context/AuthContext';
 import { OrderItem, OrderStatus, OrderType, Producto, PagoConcepto } from '@/types';
 import { isOilProduct, resolveOrderTotal } from '@/app/lib/order-pricing';
 import { isOrderStateConflictError } from '@/app/lib/order-state-errors';
-import { X, Plus, Trash2, ShieldAlert, Loader2, Landmark, CreditCard, Coins, Gift } from 'lucide-react';
+import { X, Plus, Trash2, ShieldAlert, Loader2, Landmark, CreditCard, Coins, Gift, AlertTriangle, CheckCircle2 } from 'lucide-react';
+
+interface LimitExceededDetails {
+    effectiveLimitGrams: number;
+    dispensedGrams: number;
+    orderFlowerGrams: number;
+    projectedDispensedGrams: number;
+    excessGrams: number;
+    availableGrams: number;
+    monthLabel?: string;
+}
 
 interface PaymentLine {
     id: string;
@@ -23,6 +34,9 @@ interface PaymentRegistrationModalProps {
         commandId?: string
     ) => Promise<void>;
     onOrderStateConflict?: () => Promise<void> | void;
+    onRegularized?: () => Promise<void> | void;
+    orderId?: string;
+    targetStatus?: 'entregado' | 'retirado';
     orderItems: OrderItem[];
     socioName: string;
     orderSummary?: {
@@ -62,16 +76,30 @@ export default function PaymentRegistrationModal({
     isOpen,
     onClose,
     onConfirm,
+    onRegularized,
+    orderId,
+    targetStatus,
     orderItems,
     socioName,
     orderSummary,
     onOrderStateConflict
 }: PaymentRegistrationModalProps) {
+    const { user, session } = useAuth();
+    const isAdmin = String(user?.rol || '').trim().toLowerCase() === 'admin';
     const [products, setProducts] = useState<Producto[]>([]);
     const [aportePorGramo, setAportePorGramo] = useState<number>(10000);
     const [loadingProducts, setLoadingProducts] = useState(true);
     const [submitting, setSubmitting] = useState(false);
     const attemptCommandIdsRef = useRef<Map<string, string>>(new Map());
+    const [limitExceeded, setLimitExceeded] = useState<LimitExceededDetails | null>(null);
+    const [showRegularizeForm, setShowRegularizeForm] = useState(false);
+    const [regConfirmed, setRegConfirmed] = useState(false);
+    const [regDate, setRegDate] = useState('');
+    const [regReason, setRegReason] = useState('');
+    const [regEvidence, setRegEvidence] = useState('');
+    const [regPaymentsPayload, setRegPaymentsPayload] = useState<Array<{ amount: number; method: string; reference?: string; concepto: string }>>([]);
+    const [regIsBonificado, setRegIsBonificado] = useState(false);
+    const [regError, setRegError] = useState<string | null>(null);
     
     // Limits
     const [exceedsFlowers, setExceedsFlowers] = useState(false);
@@ -212,9 +240,32 @@ export default function PaymentRegistrationModal({
                 await onConfirm(formatted, false, undefined, commandId);
             }
             attemptCommandIdsRef.current.clear();
+            setLimitExceeded(null);
+            setShowRegularizeForm(false);
             onClose();
         } catch (error: any) {
             console.error("Error in PaymentRegistrationModal confirm:", error);
+            if (error?.code === 'MONTHLY_LIMIT_EXCEEDED' || /MONTHLY_LIMIT_EXCEEDED/i.test(error?.message || '')) {
+                const det: LimitExceededDetails = error?.limitDetails || {
+                    effectiveLimitGrams: 40,
+                    dispensedGrams: 0,
+                    orderFlowerGrams: totalFlowersGrams,
+                    projectedDispensedGrams: totalFlowersGrams,
+                    excessGrams: 0,
+                    availableGrams: 0,
+                };
+                setLimitExceeded(det);
+                setRegPaymentsPayload(
+                    paymentMode === 'aporte'
+                        ? paymentLines.filter(l => l.amount > 0).map(l => ({ amount: l.amount, method: l.method, reference: l.reference?.trim() || undefined, concepto: l.concepto }))
+                        : []
+                );
+                setRegIsBonificado(paymentMode === 'bonificado');
+                const nowLocal = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+                setRegDate(nowLocal);
+                setRegError(null);
+                return;
+            }
             alert(error?.message || "Hubo un error al confirmar la entrega.");
             if (isOrderStateConflictError(error)) {
                 attemptCommandIdsRef.current.clear();
@@ -230,6 +281,67 @@ export default function PaymentRegistrationModal({
     };
 
     const totalAporte = paymentLines.reduce((acc, l) => acc + (l.amount || 0), 0);
+
+    const handleRegularizeSubmit = async () => {
+        if (!orderId || !isAdmin || submitting) return;
+        setRegError(null);
+        if (!regConfirmed) {
+            setRegError('Debe confirmar expresamente que la entrega física ya ocurrió.');
+            return;
+        }
+        if (!regDate || new Date(regDate).getTime() > Date.now()) {
+            setRegError('Debe ingresar una fecha real de entrega válida y no futura.');
+            return;
+        }
+        if (regReason.trim().length < 5) {
+            setRegError('El motivo de regularización es obligatorio (mínimo 5 caracteres).');
+            return;
+        }
+        if (regEvidence.trim().length < 3) {
+            setRegError('La referencia documental o evidencia es obligatoria.');
+            return;
+        }
+
+        setSubmitting(true);
+        try {
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
+
+            const resolvedTarget = targetStatus || (orderSummary?.tipoPedido === 'retiro_sede' ? 'retirado' : 'entregado');
+            const cmdId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                ? crypto.randomUUID()
+                : `${Date.now()}-0000-4000-8000-000000000000`;
+
+            const res = await fetch(`/api/admin/pedidos/${orderId}/regularize-physical-delivery`, {
+                method: 'POST',
+                headers,
+                credentials: 'include',
+                body: JSON.stringify({
+                    confirm_occurred: true,
+                    target_status: resolvedTarget,
+                    physical_delivered_at: new Date(regDate).toISOString(),
+                    reason: regReason.trim(),
+                    evidence_ref: regEvidence.trim(),
+                    command_id: cmdId,
+                    payments: regPaymentsPayload,
+                    is_bonificado: regIsBonificado,
+                }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                setRegError(data.error || 'No se pudo registrar la entrega realizada.');
+                return;
+            }
+            setLimitExceeded(null);
+            setShowRegularizeForm(false);
+            await onRegularized?.();
+            onClose();
+        } catch (err: any) {
+            setRegError(err?.message || 'Error al registrar regularización.');
+        } finally {
+            setSubmitting(false);
+        }
+    };
 
     return (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[150] flex items-center justify-center p-4">
@@ -248,6 +360,140 @@ export default function PaymentRegistrationModal({
 
                 {/* Content */}
                 <div className="p-6 overflow-y-auto space-y-6 flex-1">
+                    {limitExceeded && (
+                        <div className="bg-amber-50 dark:bg-amber-950/25 border border-amber-300 dark:border-amber-800 p-4 rounded-xl space-y-4">
+                            <div className="flex gap-3 items-start">
+                                <AlertTriangle className="shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" size={22} />
+                                <div className="space-y-1 flex-1">
+                                    <h4 className="text-sm font-black text-amber-900 dark:text-amber-200">
+                                        Límite mensual interno superado
+                                    </h4>
+                                    <p className="text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
+                                        No es posible autorizar una nueva entrega porque excede el límite mensual vigente. Si esta entrega física <strong>ya ocurrió realmente</strong>, podés documentarla abajo.
+                                    </p>
+                                </div>
+                            </div>
+
+                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 bg-background/80 p-3 rounded-lg border border-amber-200 dark:border-amber-900/60 text-xs">
+                                <div>
+                                    <div className="text-[11px] text-muted-foreground">Límite efectivo</div>
+                                    <div className="font-bold text-foreground">{limitExceeded.effectiveLimitGrams} g</div>
+                                </div>
+                                <div>
+                                    <div className="text-[11px] text-muted-foreground">Dispensado en el mes</div>
+                                    <div className="font-bold text-foreground">{limitExceeded.dispensedGrams} g</div>
+                                </div>
+                                <div>
+                                    <div className="text-[11px] text-muted-foreground">Cantidad del pedido</div>
+                                    <div className="font-bold text-foreground">{limitExceeded.orderFlowerGrams} g</div>
+                                </div>
+                                <div>
+                                    <div className="text-[11px] text-muted-foreground">Total resultante</div>
+                                    <div className="font-bold text-amber-700 dark:text-amber-300">{limitExceeded.projectedDispensedGrams} g</div>
+                                </div>
+                                <div>
+                                    <div className="text-[11px] text-muted-foreground">Exceso sobre límite</div>
+                                    <div className="font-bold text-red-600 dark:text-red-400">+{limitExceeded.excessGrams} g</div>
+                                </div>
+                                <div>
+                                    <div className="text-[11px] text-muted-foreground">Saldo disponible</div>
+                                    <div className="font-bold text-foreground">{limitExceeded.availableGrams} g</div>
+                                </div>
+                            </div>
+
+                            {isAdmin && orderId && (
+                                <div className="pt-1 space-y-3">
+                                    {!showRegularizeForm ? (
+                                        <button
+                                            type="button"
+                                            onClick={() => setShowRegularizeForm(true)}
+                                            className="w-full py-2.5 px-4 rounded-xl border border-amber-500/60 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition-colors"
+                                        >
+                                            Registrar entrega ya realizada
+                                        </button>
+                                    ) : (
+                                        <div className="space-y-3 bg-background p-4 rounded-xl border border-border">
+                                            <div className="text-xs font-bold text-foreground">
+                                                Regularización documental de entrega física ya realizada
+                                            </div>
+                                            <label className="flex items-start gap-2 text-xs cursor-pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={regConfirmed}
+                                                    onChange={(e) => setRegConfirmed(e.target.checked)}
+                                                    className="mt-0.5"
+                                                />
+                                                <span>Confirmo expresamente que la entrega física de este pedido ya ocurrió y no autoriza entregas futuras.</span>
+                                            </label>
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                                <div>
+                                                    <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Fecha real de entrega</label>
+                                                    <input
+                                                        type="datetime-local"
+                                                        value={regDate}
+                                                        max={new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16)}
+                                                        onChange={(e) => setRegDate(e.target.value)}
+                                                        className="w-full px-3 py-1.5 text-xs rounded-lg border border-border bg-background"
+                                                    />
+                                                </div>
+                                                <div>
+                                                    <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Administrador responsable</label>
+                                                    <input
+                                                        type="text"
+                                                        readOnly
+                                                        value={`${user?.nombre || ''} ${user?.apellido || ''}`.trim() || 'Administrador'}
+                                                        className="w-full px-3 py-1.5 text-xs rounded-lg border border-border bg-muted/40 text-muted-foreground"
+                                                    />
+                                                </div>
+                                            </div>
+                                            <div>
+                                                <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Referencia documental / evidencia *</label>
+                                                <input
+                                                    type="text"
+                                                    value={regEvidence}
+                                                    onChange={(e) => setRegEvidence(e.target.value)}
+                                                    placeholder="Ej: Cuaderno físico pág. 42 / Remito firmado #108"
+                                                    className="w-full px-3 py-1.5 text-xs rounded-lg border border-border bg-background"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Motivo de regularización *</label>
+                                                <textarea
+                                                    rows={2}
+                                                    value={regReason}
+                                                    onChange={(e) => setRegReason(e.target.value)}
+                                                    placeholder="Describí por qué se registra esta entrega realizada..."
+                                                    className="w-full px-3 py-1.5 text-xs rounded-lg border border-border bg-background"
+                                                />
+                                            </div>
+                                            {regError && (
+                                                <div className="text-xs text-red-600 dark:text-red-400 font-medium">{regError}</div>
+                                            )}
+                                            <div className="flex gap-2 justify-end">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setShowRegularizeForm(false)}
+                                                    disabled={submitting}
+                                                    className="px-3 py-1.5 text-xs rounded-lg border border-border hover:bg-muted"
+                                                >
+                                                    Cancelar
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={handleRegularizeSubmit}
+                                                    disabled={submitting}
+                                                    className="px-4 py-1.5 text-xs rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold flex items-center gap-1.5"
+                                                >
+                                                    {submitting ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}
+                                                    Confirmar regularización
+                                                </button>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+                        </div>
+                    )}
                     
                     {/* Legal limits check */}
                     {loadingProducts ? (

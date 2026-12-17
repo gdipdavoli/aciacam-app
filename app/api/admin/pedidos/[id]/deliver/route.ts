@@ -110,6 +110,16 @@ export async function POST(
                     error: `Límite mensual vigente excedido: ${summary.dispensedGrams}g dispensados en ${summary.monthLabel} + ${validation.flowerGrams}g de este pedido = ${projectedDispensed}g (límite vigente: ${limitResolution.effectiveLimitGrams}g).`,
                     code: 'MONTHLY_LIMIT_EXCEEDED',
                     summary,
+                    limitDetails: {
+                        effectiveLimitGrams: limitResolution.effectiveLimitGrams,
+                        dispensedGrams: summary.dispensedGrams,
+                        orderFlowerGrams: validation.flowerGrams,
+                        projectedDispensedGrams: projectedDispensed,
+                        excessGrams: Number(Math.max(0, projectedDispensed - limitResolution.effectiveLimitGrams).toFixed(2)),
+                        availableGrams: summary.remainingAfterDispensedGrams,
+                        monthLabel: summary.monthLabel,
+                        limitMode: limitResolution.limitMode,
+                    },
                 },
                 { status: 409 }
             );

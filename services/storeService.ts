@@ -909,6 +909,26 @@ export const StoreService = {
                     .maybeSingle();
                 throw createOrderStateConflictError(translateOrderStateError(error.message, freshRow?.estado));
             }
+            if (/MONTHLY_LIMIT_EXCEEDED/i.test(error.message || '')) {
+                const m = String(error.message).match(/(\d+(?:\.\d+)?)g\s+dispensados\s+\+\s+(\d+(?:\.\d+)?)g\s+pedido\s*=\s*(\d+(?:\.\d+)?)g\s*>\s*(\d+(?:\.\d+)?)g/i);
+                const errObj: any = new Error(error.message);
+                errObj.code = 'MONTHLY_LIMIT_EXCEEDED';
+                if (m) {
+                    const disp = Number(m[1]);
+                    const ord = Number(m[2]);
+                    const proj = Number(m[3]);
+                    const lim = Number(m[4]);
+                    errObj.limitDetails = {
+                        effectiveLimitGrams: lim,
+                        dispensedGrams: disp,
+                        orderFlowerGrams: ord,
+                        projectedDispensedGrams: proj,
+                        excessGrams: Number(Math.max(0, proj - lim).toFixed(2)),
+                        availableGrams: Number(Math.max(0, lim - disp).toFixed(2)),
+                    };
+                }
+                throw errObj;
+            }
             throw new Error(error.message || "Error al procesar el pago y confirmar pedido.");
         }
 
@@ -999,7 +1019,10 @@ export const StoreService = {
             });
             if (!res.ok) {
                 const err = await res.json().catch(() => ({ error: 'Error al confirmar entrega' }));
-                throw new Error(err.error || 'Error al confirmar entrega');
+                const thrown: any = new Error(err.error || 'Error al confirmar entrega');
+                if (err.code) thrown.code = err.code;
+                if (err.limitDetails) thrown.limitDetails = err.limitDetails;
+                throw thrown;
             }
             return;
         }

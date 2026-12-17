@@ -201,6 +201,8 @@ export function computeAnnualComparisonStats(params: {
         anomalyMissingEffectiveCount: 0,
         indeterminateCount: 0,
         indeterminableItemsCount: 0,
+        regularizedCount: 0,
+        regularizedFlowerGrams: 0,
     };
 
     const deliveredOrders = (params.pedidos || []).filter((p: any) =>
@@ -228,6 +230,10 @@ export function computeAnnualComparisonStats(params: {
         if (y === params.selectedYear) {
             if (res.source === 'effective') quality.effectiveCount++;
             else quality.historicalEstimatedCount++;
+            if (p.regularizado_fisicamente === true) {
+                quality.regularizedCount++;
+                quality.regularizedFlowerGrams = Number((quality.regularizedFlowerGrams + metrics.flowerGrams).toFixed(2));
+            }
 
             buckets[m].gramosSelected = Number((buckets[m].gramosSelected + metrics.flowerGrams).toFixed(2));
             buckets[m].goterosSelected += metrics.goterosCount;

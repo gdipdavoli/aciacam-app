@@ -1359,6 +1359,13 @@ export default function AdminOrdersPage() {
             {showPaymentModal && paymentModalOrder && paymentModalTargetStatus && (
                 <PaymentRegistrationModal
                     isOpen={showPaymentModal}
+                    orderId={paymentModalOrder.id}
+                    targetStatus={paymentModalTargetStatus === 'retirado' ? 'retirado' : 'entregado'}
+                    onRegularized={async () => {
+                        setShowPaymentModal(false);
+                        setPaymentModalOrder(null);
+                        await fetchOrders();
+                    }}
                     orderItems={paymentModalOrder.items || []}
                     socioName={paymentModalOrder.socio ? `${paymentModalOrder.socio.nombre} ${paymentModalOrder.socio.apellido}` : 'Socio'}
                     orderSummary={{

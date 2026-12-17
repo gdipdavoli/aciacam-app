@@ -851,6 +851,13 @@ export default function PickingPage() {
             {showPaymentModal && paymentModalOrder && (
                 <PaymentRegistrationModal
                     isOpen={showPaymentModal}
+                    orderId={paymentModalOrder.id}
+                    targetStatus={paymentModalOrder.tipoPedido === 'retiro_sede' ? 'retirado' : 'entregado'}
+                    onRegularized={async () => {
+                        setShowPaymentModal(false);
+                        setPaymentModalOrder(null);
+                        await fetchData();
+                    }}
                     onClose={() => {
                         setShowPaymentModal(false);
                         setPaymentModalOrder(null);
