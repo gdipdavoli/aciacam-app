@@ -92,8 +92,8 @@ async function main() {
     // 10. Non-admin (socio) rejected + authenticated REVOKE verified (OBS-07)
     const privCheck = await pg.query(`
       SELECT
-        has_function_privilege('anon', 'public.admin_rectify_order_item_weight(uuid, uuid, numeric, numeric, text, text)', 'EXECUTE') AS anon_exec,
-        has_function_privilege('authenticated', 'public.admin_rectify_order_item_weight(uuid, uuid, numeric, numeric, text, text)', 'EXECUTE') AS auth_exec,
+        has_function_privilege('anon', 'public.admin_rectify_order_item_weight(uuid, uuid, numeric, numeric, text, uuid, text, text)', 'EXECUTE') AS anon_exec,
+        has_function_privilege('authenticated', 'public.admin_rectify_order_item_weight(uuid, uuid, numeric, numeric, text, uuid, text, text)', 'EXECUTE') AS auth_exec,
         has_function_privilege('anon', 'public.admin_update_product_with_weight_audit(uuid, jsonb, uuid, uuid, jsonb)', 'EXECUTE') AS anon_prod_exec,
         has_function_privilege('authenticated', 'public.admin_update_product_with_weight_audit(uuid, jsonb, uuid, uuid, jsonb)', 'EXECUTE') AS auth_prod_exec
     `);
@@ -113,17 +113,27 @@ async function main() {
     assert.ok(errDirect.length > 0);
     console.log('✓ Test 11: Modificación directa de items en pedido terminal bloqueada');
 
-    // First verify service_role without actor_identifier is rejected
+    // First verify service_role without valid active admin UUID or without technical_executor is rejected
     await pg.query(`SELECT set_config('request.jwt.claim.sub', '', false), set_config('request.jwt.claims', jsonb_build_object('role', 'service_role')::text, false)`);
     let errNoActor = '';
     try { await pg.query(`SELECT public.admin_rectify_order_item_weight($1, $2, 5, 10, 'Sin responsable')`, [oRect, pBruce10]); } catch (e: any) { errNoActor = e.message; }
-    assert.ok(errNoActor.includes('UNAUTHORIZED_RECTIFICATION_ACTOR'));
+    assert.ok(errNoActor.includes('UNAUTHORIZED_RECTIFICATION_ADMIN'));
 
-    // 1, 2, 6, 7, 8. Rectify delivered order 5g -> 10g (40g -> 45g > 40g) via service_role with actor_identifier
-    const r1 = await pg.query(`SELECT public.admin_rectify_order_item_weight($1, $2, 5, 10, 'Corrección peso catálogo Bruce Banner 10G', 'admin-test@aciacam.org') AS res`, [oRect, pBruce10]);
+    let errFakeAdmin = '';
+    try { await pg.query(`SELECT public.admin_rectify_order_item_weight($1, $2, 5, 10, 'Admin inexistente', $3, 'cli-script')`, [oRect, pBruce10, sTarget]); } catch (e: any) { errFakeAdmin = e.message; }
+    assert.ok(errFakeAdmin.includes('UNAUTHORIZED_RECTIFICATION_ADMIN'));
+
+    let errNoTech = '';
+    try { await pg.query(`SELECT public.admin_rectify_order_item_weight($1, $2, 5, 10, 'Sin ejecutor tecnico', $3, '')`, [oRect, pBruce10, sAdmin]); } catch (e: any) { errNoTech = e.message; }
+    assert.ok(errNoTech.includes('INVALID_TECHNICAL_EXECUTOR'));
+
+    // 1, 2, 6, 7, 8. Rectify delivered order 5g -> 10g (40g -> 45g > 40g) via service_role with verified admin + technical executor
+    const r1 = await pg.query(`SELECT public.admin_rectify_order_item_weight($1, $2, 5, 10, 'Corrección peso catálogo Bruce Banner 10G', $3, 'local-pg17-runner', 'INC-EST-02') AS res`, [oRect, pBruce10, sAdmin]);
     assert.equal(r1.rows[0].res.rectified, true);
-    assert.equal(r1.rows[0].res.actor_identifier, 'admin-test@aciacam.org');
-    assert.equal(r1.rows[0].res.executed_via, 'service_role');
+    assert.equal(r1.rows[0].res.authorizing_admin_socio_id, sAdmin);
+    assert.equal(r1.rows[0].res.technical_executor, 'local-pg17-runner');
+    assert.equal(r1.rows[0].res.execution_role, 'service_role');
+    assert.equal(r1.rows[0].res.incident, 'INC-EST-02');
 
     // Also switch to Admin context for subsequent tests
     await pg.query(`SELECT set_config('request.jwt.claim.sub', $1, false), set_config('request.jwt.claims', jsonb_build_object('sub', $1, 'role', 'authenticated')::text, false)`, [uAdmin]);
@@ -145,25 +155,25 @@ async function main() {
     console.log('✓ Test 3: Nueva entrega bloqueada tras superar límite (45g > 40g)');
 
     // 4. Rectify pending order
-    const rPend = await pg.query(`SELECT public.admin_rectify_order_item_weight($1, $2, 5, 10, 'Corrección pendiente', 'admin-test@aciacam.org') AS res`, [oPend, pBruce10]);
+    const rPend = await pg.query(`SELECT public.admin_rectify_order_item_weight($1, $2, 5, 10, 'Corrección pendiente', $3, 'local-pg17-runner') AS res`, [oPend, pBruce10, sAdmin]);
     assert.equal(rPend.rows[0].res.rectified, true);
     console.log('✓ Test 4: Corrección de pedido pendiente OK');
 
     // 5. Cancelled order excluded
     let errCanc = '';
-    try { await pg.query(`SELECT public.admin_rectify_order_item_weight($1, $2, 5, 10, 'Intento cancelado', 'admin-test@aciacam.org')`, [oCanc, pBruce10]); } catch (e: any) { errCanc = e.message; }
+    try { await pg.query(`SELECT public.admin_rectify_order_item_weight($1, $2, 5, 10, 'Intento cancelado', $3, 'local-pg17-runner')`, [oCanc, pBruce10, sAdmin]); } catch (e: any) { errCanc = e.message; }
     assert.ok(errCanc.includes('RECTIFICATION_CANCELLED_FORBIDDEN'));
     console.log('✓ Test 5: Pedido cancelado excluido');
 
     // 9. Idempotent re-execution
-    const rIdem = await pg.query(`SELECT public.admin_rectify_order_item_weight($1, $2, 5, 10, 'Reintento idempotente', 'admin-test@aciacam.org') AS res`, [oRect, pBruce10]);
+    const rIdem = await pg.query(`SELECT public.admin_rectify_order_item_weight($1, $2, 5, 10, 'Reintento idempotente', $3, 'local-pg17-runner') AS res`, [oRect, pBruce10, sAdmin]);
     assert.equal(rIdem.rows[0].res.idempotent, true);
     assert.equal(rIdem.rows[0].res.rectified, false);
     console.log('✓ Test 9: Reejecución idempotente OK');
 
     // 13. Transactional rollback on error + zero leftover nonces
     let errRb = '';
-    try { await pg.query(`SELECT public.admin_rectify_order_item_weight($1, $2, 5, 10, 'abc', 'admin-test@aciacam.org')`, [oRect, pBruce10]); } catch (e: any) { errRb = e.message; }
+    try { await pg.query(`SELECT public.admin_rectify_order_item_weight($1, $2, 5, 10, 'abc', $3, 'local-pg17-runner')`, [oRect, pBruce10, sAdmin]); } catch (e: any) { errRb = e.message; }
     assert.ok(errRb.includes('INVALID_RECTIFICATION_REASON'));
     const nonces = await pg.query(`SELECT count(*)::int AS c FROM app_private.rectification_nonces`);
     assert.equal(nonces.rows[0].c, 0);
@@ -183,7 +193,7 @@ async function main() {
     try {
       await c1.query(`SELECT set_config('request.jwt.claim.sub', $1, false), set_config('request.jwt.claims', jsonb_build_object('sub', $1, 'role', 'authenticated')::text, false)`, [uAdmin]);
       const resC = await Promise.allSettled([
-        c1.query(`SELECT public.admin_rectify_order_item_weight($1, $2, 5, 10, 'Concurrente', 'admin-test@aciacam.org')`, [oC1, pBruce10]),
+        c1.query(`SELECT public.admin_rectify_order_item_weight($1, $2, 5, 10, 'Concurrente', $3, 'local-pg17-runner')`, [oC1, pBruce10, sAdmin]),
         c2.query(`UPDATE public.pedidos SET estado = 'retirado' WHERE id = $1`, [oC2]),
       ]);
       // Either rectification runs first and blocks c2 (45>40), or c2 runs first (35+5=40) and rectification runs after; both never lose serialization
@@ -218,10 +228,15 @@ async function main() {
     assert.equal(validateProductWeight({ nombre: 'Flor X', tipo: 'flor', peso_gramos: 0 }).valid, false);
     console.log('✓ Tests 14, 15: Equivalencia SQL/Tarjeta/Estadísticas (50g) y validación catálogo Bloque C OK');
 
-    // 17-18. Atomicidad de auditoría de catálogo (admin_update_product_with_weight_audit) + actor_identifier en audit_logs
-    const rectLog = await pg.query(`SELECT details FROM public.audit_logs WHERE action = 'INC_EST02_SNAPSHOT_WEIGHT_RECTIFIED' AND entity_id = $1 LIMIT 1`, [oRect]);
-    assert.equal(rectLog.rows[0].details.actor_identifier, 'admin-test@aciacam.org');
-    assert.ok(rectLog.rows[0].details.executed_via);
+    // 17-18. Atomicidad de auditoría de catálogo (admin_update_product_with_weight_audit) + trazabilidad completa sin sesión ficticia
+    const rectLog = await pg.query(`SELECT user_id, actor_socio_id, details FROM public.audit_logs WHERE action = 'INC_EST02_SNAPSHOT_WEIGHT_RECTIFIED' AND entity_id = $1 LIMIT 1`, [oRect]);
+    assert.equal(rectLog.rows[0].user_id, null);
+    assert.equal(rectLog.rows[0].actor_socio_id, sAdmin);
+    assert.equal(rectLog.rows[0].details.authorizing_admin_socio_id, sAdmin);
+    assert.equal(rectLog.rows[0].details.technical_executor, 'local-pg17-runner');
+    assert.equal(rectLog.rows[0].details.execution_role, 'service_role');
+    assert.equal(rectLog.rows[0].details.incident, 'INC-EST-02');
+    assert.ok(rectLog.rows[0].details.executed_at);
 
     let errAtomic = '';
     try {

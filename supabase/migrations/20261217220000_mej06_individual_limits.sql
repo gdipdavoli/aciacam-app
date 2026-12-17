@@ -1,5 +1,5 @@
 -- MEJ-06: Límites mensuales individuales y política de incorporación de nuevos socios
--- Migración incremental compatible con 20261216120000 y 20261217120000.
+-- Migración incremental compatible con 20261216120000, 20261217120000 y 20261217200000 (INC-EST-02).
 
 -- 1. Configuración global: límite predeterminado para nuevos socios (inicial: 20g)
 INSERT INTO public.global_configs (key, value, updated_at)
@@ -86,7 +86,7 @@ CREATE OR REPLACE FUNCTION public.fn_mej03_enforce_monthly_limit()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public, pg_temp
+SET search_path = public, app_private, pg_temp
 AS $$
 DECLARE
     v_ref_ts timestamptz;
@@ -127,6 +127,21 @@ BEGIN
     END IF;
 
     IF NOT v_transitioning_to_delivered AND NOT v_post_delivery_mutation THEN
+        RETURN NEW;
+    END IF;
+
+    IF TG_OP = 'UPDATE'
+       AND OLD.estado IS NOT DISTINCT FROM NEW.estado
+       AND EXISTS (
+           SELECT 1 FROM app_private.rectification_nonces
+           WHERE txid = txid_current() AND order_id = NEW.id
+       )
+       AND NOT EXISTS (
+           SELECT 1
+           FROM public.order_stock_quantities(OLD.items) AS o
+           FULL JOIN public.order_stock_quantities(NEW.items) AS n ON n.product_id = o.product_id
+           WHERE coalesce(n.quantity, 0) <> coalesce(o.quantity, 0)
+       ) THEN
         RETURN NEW;
     END IF;
 

@@ -15,6 +15,7 @@ REVOKE ALL ON SCHEMA app_private FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON TABLE app_private.rectification_nonces FROM PUBLIC, anon, authenticated;
 
 DROP FUNCTION IF EXISTS public.admin_rectify_order_item_weight(uuid, uuid, numeric, numeric, text);
+DROP FUNCTION IF EXISTS public.admin_rectify_order_item_weight(uuid, uuid, numeric, numeric, text, text);
 
 CREATE OR REPLACE FUNCTION public.admin_rectify_order_item_weight(
     p_order_id uuid,
@@ -22,7 +23,9 @@ CREATE OR REPLACE FUNCTION public.admin_rectify_order_item_weight(
     p_expected_old_weight numeric,
     p_new_weight numeric,
     p_reason text,
-    p_actor_identifier text DEFAULT NULL
+    p_authorizing_admin_id uuid DEFAULT NULL,
+    p_technical_executor text DEFAULT NULL,
+    p_incident_code text DEFAULT 'INC-EST-02'
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -34,8 +37,13 @@ DECLARE
     v_jwt_role text := coalesce(auth.jwt()->>'role', '');
     v_is_privileged boolean := false;
     v_actor_socio_id uuid := null;
-    v_actor_ident text := nullif(btrim(coalesce(p_actor_identifier, '')), '');
-    v_executed_via text;
+    v_auth_admin_socio_id uuid := null;
+    v_auth_admin_uid uuid := null;
+    v_auth_admin_name text := null;
+    v_tech_exec text := nullif(btrim(coalesce(p_technical_executor, '')), '');
+    v_incident text := coalesce(nullif(btrim(coalesce(p_incident_code, '')), ''), 'INC-EST-02');
+    v_execution_role text;
+    v_executed_at timestamptz := now();
     v_order record;
     v_item jsonb;
     v_new_items jsonb := '[]'::jsonb;
@@ -52,32 +60,71 @@ BEGIN
         IF v_actor_uid IS NULL THEN
             RAISE EXCEPTION 'UNAUTHORIZED_RECTIFICATION: Sesión no autenticada' USING ERRCODE = '42501';
         END IF;
-        SELECT id INTO v_actor_socio_id
-        FROM public.socios
-        WHERE auth_user_id = v_actor_uid
-          AND lower(btrim(rol)) = 'admin'
-          AND lower(btrim(coalesce(status, ''))) = 'active'
+        SELECT s.id, s.auth_user_id,
+               btrim(coalesce(s.nombre, '') || coalesce(' ' || nullif(to_jsonb(s)->>'apellido', ''), ''))
+        INTO v_actor_socio_id, v_auth_admin_uid, v_auth_admin_name
+        FROM public.socios s
+        WHERE s.auth_user_id = v_actor_uid
+          AND lower(btrim(s.rol)) = 'admin'
+          AND lower(btrim(coalesce(s.status, ''))) = 'active'
         LIMIT 1;
         IF NOT FOUND THEN
             RAISE EXCEPTION 'UNAUTHORIZED_RECTIFICATION: Requiere rol admin activo' USING ERRCODE = '42501';
         END IF;
-        v_executed_via := 'authenticated_admin';
-        v_actor_ident := coalesce(v_actor_ident, v_actor_uid::text);
+        v_auth_admin_socio_id := v_actor_socio_id;
+        IF p_authorizing_admin_id IS NOT NULL AND p_authorizing_admin_id <> v_actor_socio_id THEN
+            SELECT s.id, s.auth_user_id,
+                   btrim(coalesce(s.nombre, '') || coalesce(' ' || nullif(to_jsonb(s)->>'apellido', ''), ''))
+            INTO v_auth_admin_socio_id, v_auth_admin_uid, v_auth_admin_name
+            FROM public.socios s
+            WHERE s.id = p_authorizing_admin_id
+              AND lower(btrim(s.rol)) = 'admin'
+              AND lower(btrim(coalesce(s.status, ''))) = 'active'
+            LIMIT 1;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'UNAUTHORIZED_RECTIFICATION_ADMIN: Administrador autorizante inexistente o inactivo' USING ERRCODE = '42501';
+            END IF;
+        END IF;
+        v_execution_role := 'authenticated_admin';
+        v_tech_exec := coalesce(v_tech_exec, v_actor_uid::text);
     ELSE
         IF v_actor_uid IS NULL THEN
-            IF v_actor_ident IS NULL OR length(v_actor_ident) < 3 THEN
-                RAISE EXCEPTION 'UNAUTHORIZED_RECTIFICATION_ACTOR: Identificación del responsable obligatoria cuando se ejecuta vía service_role/CLI' USING ERRCODE = '22023';
+            -- Ejecución vía service_role / postgres: nunca atribuir sesión ficticia (user_id = NULL),
+            -- pero exigir un administrador existente y activo en public.socios + ejecutor técnico explícito.
+            IF p_authorizing_admin_id IS NULL THEN
+                RAISE EXCEPTION 'UNAUTHORIZED_RECTIFICATION_ADMIN: Se requiere p_authorizing_admin_id de un administrador existente y activo' USING ERRCODE = '42501';
             END IF;
-            SELECT id INTO v_actor_socio_id
-            FROM public.socios
-            WHERE lower(btrim(rol)) = 'admin'
-              AND lower(btrim(coalesce(status, ''))) = 'active'
-              AND (id::text = v_actor_ident OR auth_user_id::text = v_actor_ident)
+            SELECT s.id, s.auth_user_id,
+                   btrim(coalesce(s.nombre, '') || coalesce(' ' || nullif(to_jsonb(s)->>'apellido', ''), ''))
+            INTO v_auth_admin_socio_id, v_auth_admin_uid, v_auth_admin_name
+            FROM public.socios s
+            WHERE s.id = p_authorizing_admin_id
+              AND lower(btrim(s.rol)) = 'admin'
+              AND lower(btrim(coalesce(s.status, ''))) = 'active'
             LIMIT 1;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'UNAUTHORIZED_RECTIFICATION_ADMIN: El administrador autorizante % no existe o no está activo', p_authorizing_admin_id USING ERRCODE = '42501';
+            END IF;
+            IF v_tech_exec IS NULL OR length(v_tech_exec) < 3 THEN
+                RAISE EXCEPTION 'INVALID_TECHNICAL_EXECUTOR: Se requiere ejecutor técnico identificable (mínimo 3 caracteres)' USING ERRCODE = '22023';
+            END IF;
+            v_actor_socio_id := v_auth_admin_socio_id;
         ELSE
-            v_actor_ident := coalesce(v_actor_ident, v_actor_uid::text);
+            SELECT s.id, s.auth_user_id,
+                   btrim(coalesce(s.nombre, '') || coalesce(' ' || nullif(to_jsonb(s)->>'apellido', ''), ''))
+            INTO v_auth_admin_socio_id, v_auth_admin_uid, v_auth_admin_name
+            FROM public.socios s
+            WHERE s.id = coalesce(p_authorizing_admin_id, (SELECT id FROM public.socios WHERE auth_user_id = v_actor_uid LIMIT 1))
+              AND lower(btrim(s.rol)) = 'admin'
+              AND lower(btrim(coalesce(s.status, ''))) = 'active'
+            LIMIT 1;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'UNAUTHORIZED_RECTIFICATION_ADMIN: Administrador autorizante inexistente o inactivo' USING ERRCODE = '42501';
+            END IF;
+            v_actor_socio_id := v_auth_admin_socio_id;
+            v_tech_exec := coalesce(v_tech_exec, v_actor_uid::text);
         END IF;
-        v_executed_via := CASE WHEN v_jwt_role = 'service_role' THEN 'service_role' ELSE session_user END;
+        v_execution_role := CASE WHEN v_jwt_role = 'service_role' THEN 'service_role' ELSE session_user END;
     END IF;
 
     IF p_new_weight IS NULL OR p_new_weight <= 0 OR p_expected_old_weight IS NULL OR p_expected_old_weight <= 0 THEN
@@ -179,14 +226,19 @@ BEGIN
         'pedidos',
         p_order_id::text,
         jsonb_build_object(
+            'incident', v_incident,
+            'reason', btrim(p_reason),
+            'authorizing_admin_socio_id', v_auth_admin_socio_id,
+            'authorizing_admin_auth_user_id', v_auth_admin_uid,
+            'authorizing_admin_name', v_auth_admin_name,
+            'technical_executor', v_tech_exec,
+            'execution_role', v_execution_role,
+            'executed_at', v_executed_at,
+            'session_user', session_user,
             'product_id', p_product_id,
             'expected_old_weight', p_expected_old_weight,
             'new_weight', p_new_weight,
             'items_rectified', v_changed_count,
-            'reason', btrim(p_reason),
-            'actor_identifier', v_actor_ident,
-            'executed_via', v_executed_via,
-            'session_user', session_user,
             'previous_items', v_order.items,
             'new_items', v_new_items
         )
@@ -201,15 +253,18 @@ BEGIN
         'items_rectified', v_changed_count,
         'old_weight', p_expected_old_weight,
         'new_weight', p_new_weight,
-        'actor_identifier', v_actor_ident,
-        'executed_via', v_executed_via
+        'incident', v_incident,
+        'authorizing_admin_socio_id', v_auth_admin_socio_id,
+        'technical_executor', v_tech_exec,
+        'execution_role', v_execution_role,
+        'executed_at', v_executed_at
     );
 END;
 $$;
 
 -- OBS-07: Acceso exclusivo vía mecanismo administrativo autorizado (service_role / postgres)
-REVOKE ALL ON FUNCTION public.admin_rectify_order_item_weight(uuid, uuid, numeric, numeric, text, text) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.admin_rectify_order_item_weight(uuid, uuid, numeric, numeric, text, text) TO service_role;
+REVOKE ALL ON FUNCTION public.admin_rectify_order_item_weight(uuid, uuid, numeric, numeric, text, uuid, text, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.admin_rectify_order_item_weight(uuid, uuid, numeric, numeric, text, uuid, text, text) TO service_role;
 
 -- Actualización atómica de producto + auditoría de peso (Sección 2: evita actualización sin auditoría)
 CREATE OR REPLACE FUNCTION public.admin_update_product_with_weight_audit(
