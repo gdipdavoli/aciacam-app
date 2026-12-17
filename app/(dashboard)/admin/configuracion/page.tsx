@@ -13,7 +13,11 @@ export default function ConfiguracionPage() {
     const [configs, setConfigs] = useState<Record<string, any>>({
         aporte_por_gramo: 10000,
         limite_gramos_max: 40,
-        limite_gramos_min: 5
+        limite_gramos_min: 5,
+        limite_transitorio_activo: false,
+        limite_transitorio_gramos: 40,
+        limite_transitorio_inicio: '',
+        limite_transitorio_fin: ''
     });
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
@@ -50,12 +54,37 @@ export default function ConfiguracionPage() {
         setMessage(null);
 
         try {
-            // Save each config
-            await Promise.all(
-                Object.entries(configs).map(([key, value]) => 
-                    StoreService.updateGlobalConfig(key, value)
-                )
-            );
+            const aporte = Number(configs.aporte_por_gramo);
+            const minG = Number(configs.limite_gramos_min);
+            const maxG = Number(configs.limite_gramos_max);
+            const transActive = configs.limite_transitorio_activo === true || configs.limite_transitorio_activo === 'true';
+            const transG = Number(configs.limite_transitorio_gramos);
+            const transInicio = String(configs.limite_transitorio_inicio || '').trim();
+            const transFin = String(configs.limite_transitorio_fin || '').trim();
+
+            if (!Number.isFinite(aporte) || aporte < 0) throw new Error('El aporte por gramo debe ser mayor o igual a 0.');
+            if (!Number.isFinite(minG) || minG < 0) throw new Error('El límite mínimo mensual debe ser mayor o igual a 0.');
+            if (!Number.isFinite(maxG) || maxG <= 0) throw new Error('El límite máximo mensual general debe ser mayor a 0.');
+            if (minG > maxG) throw new Error('El límite mínimo mensual no puede superar el límite máximo general.');
+            if (transActive && (!Number.isFinite(transG) || transG <= 0)) {
+                throw new Error('El límite transitorio debe ser mayor a 0 gramos cuando está activo.');
+            }
+            if (transInicio && transFin && transInicio > transFin) {
+                throw new Error('La fecha de inicio del límite transitorio no puede ser posterior a la fecha de fin.');
+            }
+
+            const res = await fetch('/api/admin/configuracion', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ configs }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                throw new Error(data.error || 'Error al guardar la configuración.');
+            }
+            if (data.configs) {
+                setConfigs(prev => ({ ...prev, ...data.configs }));
+            }
             setMessage({ type: 'success', text: 'Configuración guardada correctamente.' });
             toast.success('Configuración guardada correctamente.');
         } catch (e: any) {
@@ -68,7 +97,15 @@ export default function ConfiguracionPage() {
         }
     };
 
-    const handleChange = (key: string, value: string) => {
+    const handleChange = (key: string, value: string | boolean) => {
+        if (typeof value === 'boolean') {
+            setConfigs(prev => ({ ...prev, [key]: value }));
+            return;
+        }
+        if (key === 'limite_transitorio_inicio' || key === 'limite_transitorio_fin') {
+            setConfigs(prev => ({ ...prev, [key]: value }));
+            return;
+        }
         setConfigs(prev => ({ ...prev, [key]: Number(value) }));
     };
 
@@ -130,7 +167,7 @@ export default function ConfiguracionPage() {
                                 />
                             </div>
                             <div>
-                                <label className="block text-sm font-medium mb-2">Máximo mensual (gramos)</label>
+                                <label className="block text-sm font-medium mb-2">Máximo mensual general (gramos)</label>
                                 <input
                                     type="number"
                                     value={configs.limite_gramos_max}
@@ -138,6 +175,49 @@ export default function ConfiguracionPage() {
                                     className="w-full p-3 rounded-lg border border-input bg-background focus:ring-2 focus:ring-primary focus:outline-none transition-all"
                                     min="1"
                                 />
+                            </div>
+
+                            <div className="pt-3 border-t border-border space-y-3">
+                                <label className="flex items-center gap-2.5 cursor-pointer">
+                                    <input
+                                        type="checkbox"
+                                        checked={configs.limite_transitorio_activo === true || configs.limite_transitorio_activo === 'true'}
+                                        onChange={(e) => handleChange('limite_transitorio_activo', e.target.checked)}
+                                    />
+                                    <span className="text-sm font-semibold">Activar Límite Transitorio Institucional</span>
+                                </label>
+                                {(configs.limite_transitorio_activo === true || configs.limite_transitorio_activo === 'true') && (
+                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                        <div>
+                                            <label className="block text-xs font-medium mb-1">Límite transitorio (g)</label>
+                                            <input
+                                                type="number"
+                                                value={configs.limite_transitorio_gramos ?? 40}
+                                                onChange={(e) => handleChange('limite_transitorio_gramos', e.target.value)}
+                                                className="w-full p-2.5 rounded-lg border border-input bg-background text-sm"
+                                                min="1"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block text-xs font-medium mb-1">Vigencia desde</label>
+                                            <input
+                                                type="date"
+                                                value={configs.limite_transitorio_inicio || ''}
+                                                onChange={(e) => handleChange('limite_transitorio_inicio', e.target.value)}
+                                                className="w-full p-2.5 rounded-lg border border-input bg-background text-sm"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block text-xs font-medium mb-1">Vigencia hasta</label>
+                                            <input
+                                                type="date"
+                                                value={configs.limite_transitorio_fin || ''}
+                                                onChange={(e) => handleChange('limite_transitorio_fin', e.target.value)}
+                                                className="w-full p-2.5 rounded-lg border border-input bg-background text-sm"
+                                            />
+                                        </div>
+                                    </div>
+                                )}
                             </div>
                         </div>
                     </div>

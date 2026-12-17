@@ -240,7 +240,17 @@ export default function PickingPage() {
         if (newStatus === 'entregado' || newStatus === 'retirado') {
             const order = orders.find(o => o.id === selectedOrderId);
             if (order) {
-                setPaymentModalOrder(order);
+                const check = await StoreService.checkOrderBeforeDeliveryModal(order.id, order.estado);
+                if (!check.ok) {
+                    alert(check.reason);
+                    await fetchData();
+                    return;
+                }
+                if (check.statusChanged && check.message) {
+                    alert(check.message);
+                    await fetchData();
+                }
+                setPaymentModalOrder(check.freshOrder);
                 setPaymentModalTargetStatus(newStatus);
                 setShowPaymentModal(true);
                 return;
@@ -846,6 +856,9 @@ export default function PickingPage() {
                         setPaymentModalOrder(null);
                     }}
                     onConfirm={handlePaymentConfirm}
+                    onOrderStateConflict={async () => {
+                        await fetchData();
+                    }}
                     orderItems={paymentModalOrder.items}
                     socioName={(() => {
                         const s = socios.find(soc => soc.id === paymentModalOrder.socioId);

@@ -15,8 +15,29 @@ export async function POST(request:NextRequest) {
         const key=request.headers.get('Idempotency-Key') || body.idempotencyKey;
         if(typeof key!=='string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key)) return respond({code:'INVALID_IDEMPOTENCY_KEY'},400);
         const d=body.details || {};
+        let enrichedItems = body.items;
+        if (Array.isArray(body.items) && body.items.length > 0) {
+            const productIds = Array.from(new Set(body.items.map((i: any) => i?.productoId).filter(Boolean)));
+            if (productIds.length > 0) {
+                const { data: dbProds } = await admin
+                    .from('products')
+                    .select('id, nombre, tipo, peso_gramos')
+                    .in('id', productIds);
+                const prodMap = new Map((dbProds || []).map((p: any) => [p.id, p]));
+                enrichedItems = body.items.map((item: any) => {
+                    const p = prodMap.get(item?.productoId);
+                    if (!p) return item;
+                    return {
+                        ...item,
+                        productoNombre: p.nombre,
+                        tipo: p.tipo,
+                        peso_gramos: p.peso_gramos,
+                    };
+                });
+            }
+        }
         const {data,error}=await auth.userClient.rpc('crear_pedido_socio_transaccional',{
-          p_idempotency_key:key,p_items:body.items,p_tipo_pedido:body.tipo,
+          p_idempotency_key:key,p_items:enrichedItems,p_tipo_pedido:body.tipo,
           p_direccion_entrega:d.direccionEntrega || null,p_localidad:d.localidad || null,
           p_fecha_retiro:d.fechaRetiroPreferida || null,p_franja_horaria:d.franjaHoraria || null,
           p_slot_id:d.slotId || null,p_observaciones:d.observaciones || null

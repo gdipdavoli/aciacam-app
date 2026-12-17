@@ -325,7 +325,18 @@ export default function AdminOrdersPage() {
         if (newStatus === 'entregado' || newStatus === 'retirado') {
             const order = orders.find(o => o.id === id);
             if (order) {
-                setPaymentModalOrder(order);
+                const check = await StoreService.checkOrderBeforeDeliveryModal(order.id, order.estado);
+                if (!check.ok) {
+                    alert(check.reason);
+                    setPendingChange(null);
+                    await fetchOrders();
+                    return;
+                }
+                if (check.statusChanged && check.message) {
+                    alert(check.message);
+                    await fetchOrders();
+                }
+                setPaymentModalOrder(check.freshOrder);
                 setPaymentModalTargetStatus(newStatus as any);
                 setShowPaymentModal(true);
                 setPendingChange(null);
@@ -1366,6 +1377,9 @@ export default function AdminOrdersPage() {
                         setPaymentModalTargetStatus(null);
                     }}
                     onConfirm={handlePaymentConfirm}
+                    onOrderStateConflict={async () => {
+                        await fetchOrders();
+                    }}
                 />
             )}
 

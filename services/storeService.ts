@@ -4,6 +4,12 @@ import { supabase } from './supabaseClient';
 import { calculateCartSummary, getUnitAporte, isOilProduct } from '@/app/lib/order-pricing';
 import * as DocService from './documentacionService';
 import { fetchLinkedProfile } from './linkedProfile';
+import {
+    TERMINAL_ORDER_STATUSES,
+    ORDER_STALE_STATE_MSG,
+    translateOrderStateError,
+    createOrderStateConflictError,
+} from '@/app/lib/order-state-errors';
 
 const STORAGE_KEY_PEDIDOS = 'aciacam_pedidos';
 // const STORAGE_KEY_SOCIOS = 'aciacam_socios'; // No longer used for reading
@@ -199,7 +205,7 @@ const mapPedidoFromDB = (row: any): Pedido => ({
     idempotency_key: row.idempotency_key,
     updated_at: row.updated_at,
     fecha_entrega_efectiva: row.fecha_entrega_efectiva ?? null
-});
+} as any);
 
 const pendingPaymentCommands = new Map<string, { commandId: string; expiresAt: number }>();
 
@@ -390,7 +396,7 @@ export const StoreService = {
             const productIds = Array.from(new Set(items.map(i => i.productoId).filter(Boolean)));
             const [{ data: dbProds }, cfg] = await Promise.all([
                 productIds.length > 0
-                    ? supabase.from('products').select('id, tipo, peso_gramos, aporte_unidad, precio').in('id', productIds)
+                    ? supabase.from('products').select('id, nombre, tipo, peso_gramos, aporte_unidad, precio').in('id', productIds)
                     : Promise.resolve({ data: [] as any[] }),
                 StoreService.getGlobalConfigs().catch(() => ({ aporte_por_gramo: 10000 }))
             ]);
@@ -400,7 +406,13 @@ export const StoreService = {
                 const dbProd = prodMap.get(item.productoId);
                 if (!dbProd) return item;
                 const unitAporte = getUnitAporte(dbProd, rate);
-                return { ...item, precioUnitario: unitAporte };
+                return {
+                    ...item,
+                    productoNombre: dbProd.nombre,
+                    tipo: dbProd.tipo,
+                    peso_gramos: dbProd.peso_gramos,
+                    precioUnitario: unitAporte,
+                };
             });
             const summary = calculateCartSummary(
                 authoritativeItems.map(i => ({ ...i, producto: prodMap.get(i.productoId) || null })),
@@ -753,6 +765,46 @@ export const StoreService = {
         }
     },
 
+    getPedidoById: async (orderId: string): Promise<Pedido | null> => {
+        if (!supabase) return null;
+        const { data, error } = await supabase
+            .from('pedidos')
+            .select('*, socio:socios(*)')
+            .eq('id', orderId)
+            .maybeSingle();
+        if (error || !data) return null;
+        return mapPedidoFromDB(data);
+    },
+
+    checkOrderBeforeDeliveryModal: async (
+        orderId: string,
+        knownStatus?: string
+    ): Promise<
+        | { ok: false; reason: string; freshOrder?: Pedido }
+        | { ok: true; statusChanged: boolean; message?: string; freshOrder: Pedido }
+    > => {
+        const freshOrder = await StoreService.getPedidoById(orderId);
+        if (!freshOrder) {
+            return { ok: false, reason: 'El pedido ya no existe o fue eliminado.' };
+        }
+        if (TERMINAL_ORDER_STATUSES.has(String(freshOrder.estado || '').toLowerCase())) {
+            return {
+                ok: false,
+                reason: translateOrderStateError(undefined, freshOrder.estado),
+                freshOrder,
+            };
+        }
+        if (knownStatus && freshOrder.estado !== knownStatus) {
+            return {
+                ok: true,
+                statusChanged: true,
+                message: ORDER_STALE_STATE_MSG,
+                freshOrder,
+            };
+        }
+        return { ok: true, statusChanged: false, freshOrder };
+    },
+
     confirmOrderAndPayments: async (
         orderId: string,
         targetStatus: string,
@@ -763,6 +815,16 @@ export const StoreService = {
         commandId?: string
     ): Promise<void> => {
         if (!supabase) throw new Error("Supabase client not initialized");
+
+        // Pre-check de estado actualizado para evitar enviar pagos sobre un pedido ya cancelado/entregado
+        const { data: preCheckRow } = await supabase
+            .from('pedidos')
+            .select('id, estado')
+            .eq('id', orderId)
+            .maybeSingle();
+        if (preCheckRow && TERMINAL_ORDER_STATUSES.has(String(preCheckRow.estado || '').toLowerCase())) {
+            throw createOrderStateConflictError(translateOrderStateError(undefined, preCheckRow.estado));
+        }
 
         const formattedPayments = isDonation ? [
             {
@@ -832,6 +894,14 @@ export const StoreService = {
                 pendingPaymentCommands.delete(attemptKey);
             }
             console.error("StoreService: confirmOrderAndPayments failed", error);
+            if (/PAYMENT_ORDER_ALREADY_FINALIZED|ORDER_ALREADY_FINALIZED|INVALID_STATE_TRANSITION/i.test(error.message || '')) {
+                const { data: freshRow } = await supabase
+                    .from('pedidos')
+                    .select('estado')
+                    .eq('id', orderId)
+                    .maybeSingle();
+                throw createOrderStateConflictError(translateOrderStateError(error.message, freshRow?.estado));
+            }
             throw new Error(error.message || "Error al procesar el pago y confirmar pedido.");
         }
 
@@ -909,6 +979,23 @@ export const StoreService = {
         const resolvedCommandId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
             ? crypto.randomUUID()
             : null;
+
+        if ((status === 'entregado' || status === 'retirado') && typeof window !== 'undefined') {
+            const { data: { session } } = await supabase.auth.getSession();
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
+            const res = await fetch(`/api/admin/pedidos/${pedidoId}/deliver`, {
+                method: 'POST',
+                headers,
+                credentials: 'include',
+                body: JSON.stringify({ target_status: status, command_id: resolvedCommandId })
+            });
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({ error: 'Error al confirmar entrega' }));
+                throw new Error(err.error || 'Error al confirmar entrega');
+            }
+            return;
+        }
 
         const { data, error } = await supabase.rpc('transition_order_status_transaccional', {
             p_pedido_id: pedidoId,
@@ -1414,36 +1501,42 @@ export const StoreService = {
         return mapSocioFromDB(data);
     },
 
-    updateSocio: async (id: string, updates: Partial<Socio>): Promise<Socio | void> => {
+    updateSocio: async (id: string, updates: Partial<Socio> & { expected_updated_at?: string }): Promise<Socio | void> => {
         // If in browser, use authenticated BFF endpoint
         if (typeof window !== 'undefined') {
             const { data: { session } } = await supabase.auth.getSession();
             const headers: Record<string, string> = { 'Content-Type': 'application/json' };
             if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
 
-            const payload: Record<string, any> = {
-                nombre: updates.nombre,
-                apellido: updates.apellido,
-                dni: updates.dni,
-                telefono: updates.telefono,
-                email: updates.email,
-                localidad: updates.localidad,
-                domicilio: updates.direccion,
-                fecha_nacimiento: updates.fechaNacimiento,
-                envios_habilitados: updates.envios_habilitados,
-                rol: updates.rol,
-                status: updates.status,
-                reprocann_num_tramite: updates.reprocann?.numeroTramite,
-                reprocann_fecha_alta: updates.reprocann?.fechaAlta,
-                reprocann_fecha_vencimiento: updates.reprocann?.fechaVencimiento,
-                reprocann_tipo: (updates.reprocann as any)?.tipo,
-                medico_nombre: updates.medicoNombre,
-                medico_matricula: updates.medicoMatricula,
-                diagnostico: updates.diagnosticoPrincipal,
-            };
+            const payload: Record<string, any> = {};
+            if (updates.nombre !== undefined) payload.nombre = updates.nombre;
+            if (updates.apellido !== undefined) payload.apellido = updates.apellido;
+            if (updates.dni !== undefined) payload.dni = updates.dni;
+            if (updates.telefono !== undefined) payload.telefono = updates.telefono;
+            if (updates.email !== undefined) payload.email = updates.email;
+            if (updates.localidad !== undefined) payload.localidad = updates.localidad;
+            if (updates.direccion !== undefined) payload.domicilio = updates.direccion;
+            if (updates.fechaNacimiento !== undefined) payload.fecha_nacimiento = updates.fechaNacimiento;
+            if (updates.envios_habilitados !== undefined) payload.envios_habilitados = updates.envios_habilitados;
             if (updates.bloqueado !== undefined) payload.bloqueado = updates.bloqueado;
             if (updates.motivo_bloqueo !== undefined) payload.motivo_bloqueo = updates.motivo_bloqueo;
-            if ((updates as any).updated_at !== undefined) payload.expected_updated_at = (updates as any).updated_at;
+            if (updates.ordenLibro !== undefined) payload.orden_libro = Number.isNaN(updates.ordenLibro as any) ? null : updates.ordenLibro;
+            if (updates.actaNumero !== undefined) payload.acta_numero = Number.isNaN(updates.actaNumero as any) ? null : updates.actaNumero;
+            if (updates.fechaIngresoOng !== undefined) payload.fecha_ingreso_ong = updates.fechaIngresoOng;
+            if (updates.rol !== undefined) payload.rol = updates.rol;
+            if (updates.status !== undefined) payload.status = updates.status;
+            if (updates.reprocann) {
+                if (updates.reprocann.numeroTramite !== undefined) payload.reprocann_num_tramite = updates.reprocann.numeroTramite;
+                if (updates.reprocann.fechaAlta !== undefined) payload.reprocann_fecha_alta = updates.reprocann.fechaAlta;
+                if (updates.reprocann.fechaVencimiento !== undefined) payload.reprocann_fecha_vencimiento = updates.reprocann.fechaVencimiento;
+                if (updates.reprocann.estado !== undefined) payload.reprocann_estado = updates.reprocann.estado;
+                if ((updates.reprocann as any).tipo !== undefined) payload.reprocann_tipo = (updates.reprocann as any).tipo;
+            }
+            if (updates.medicoNombre !== undefined) payload.medico_nombre = updates.medicoNombre;
+            if (updates.medicoMatricula !== undefined) payload.medico_matricula = updates.medicoMatricula;
+            if (updates.diagnosticoPrincipal !== undefined) payload.diagnostico = updates.diagnosticoPrincipal;
+            if (updates.expected_updated_at !== undefined) payload.expected_updated_at = updates.expected_updated_at;
+            else if (updates.updated_at !== undefined) payload.expected_updated_at = updates.updated_at;
 
             const res = await fetch(`/api/admin/socios/${id}`, {
                 method: 'PATCH',
@@ -1456,14 +1549,20 @@ export const StoreService = {
                 const err = await res.json().catch(() => ({ error: 'Error al actualizar socio' }));
                 throw new Error(err.error || 'Error al actualizar socio');
             }
-            const savedRow = await res.json().catch(() => null);
-            if (!savedRow || !savedRow.id) {
-                throw new Error('La respuesta del servidor no confirmó la persistencia de los cambios.');
+            const updatedRow = await res.json().catch(() => null);
+            if (!updatedRow || !updatedRow.id) {
+                throw new Error('El servidor no devolvió el registro actualizado.');
             }
-            if (updates.bloqueado !== undefined && Boolean(savedRow.bloqueado) !== Boolean(updates.bloqueado)) {
-                throw new Error('El bloqueo preventivo no quedó persistido en el servidor.');
+            if (payload.bloqueado !== undefined && Boolean(updatedRow.bloqueado) !== Boolean(payload.bloqueado)) {
+                throw new Error('La modificación de bloqueo preventivo no se reflejó en el servidor.');
             }
-            return mapSocioFromDB(savedRow);
+            if (payload.status !== undefined && updatedRow.status !== payload.status) {
+                throw new Error('El cambio de estado institucional no se reflejó en el servidor.');
+            }
+            if (payload.rol !== undefined && updatedRow.rol !== payload.rol) {
+                throw new Error('El cambio de rol no se reflejó en el servidor.');
+            }
+            return mapSocioFromDB(updatedRow);
         }
 
         if (!supabase) return;
@@ -1677,50 +1776,59 @@ export const StoreService = {
 
     getStatsData: async (startDate?: string, endDate?: string) => {
         if (!supabase) throw new Error("Supabase client not initialized");
-        
-        let queryPedidos = supabase.from('pedidos').select('*');
-        let queryPagos = supabase.from('pagos').select('*');
 
+        const fetchAllPaginated = async (table: string, applyDate?: (q: any) => any) => {
+            const rows: any[] = [];
+            let from = 0;
+            const step = 1000;
+            while (true) {
+                let q = supabase.from(table).select('*').range(from, from + step - 1);
+                if (applyDate) q = applyDate(q);
+                const { data, error } = await q;
+                if (error) throw error;
+                if (!data || data.length === 0) break;
+                rows.push(...data);
+                if (data.length < step) break;
+                from += step;
+            }
+            return rows;
+        };
+
+        let prevStartStr = '';
         if (startDate && endDate) {
             const start = new Date(startDate);
             const end = new Date(endDate);
             end.setHours(23, 59, 59, 999);
             const rangeDuration = end.getTime() - start.getTime();
             const prevStartDate = new Date(start.getTime() - rangeDuration);
-            const prevStartStr = prevStartDate.toISOString().split('T')[0];
-            
-            queryPedidos = queryPedidos
-                .gte('created_at', prevStartStr)
-                .lte('created_at', endDate + 'T23:59:59.999Z');
-            queryPagos = queryPagos
-                .gte('fecha', prevStartStr)
-                .lte('fecha', endDate + 'T23:59:59.999Z');
+            prevStartStr = prevStartDate.toISOString().split('T')[0];
         }
 
-        // Fetch everything needed for stats
-        const [
-            { data: pedidos, error: errP },
-            { data: socios, error: errS },
-            { data: productos, error: errProd },
-            { data: pagos, error: errPag }
-        ] = await Promise.all([
-            queryPedidos,
-            supabase.from('socios').select('*'),
-            supabase.from('products').select('*'),
-            queryPagos
-        ]);
+        try {
+            const [pedidos, sociosRes, productosRes, pagos] = await Promise.all([
+                fetchAllPaginated('pedidos'),
+                supabase.from('socios').select('*'),
+                supabase.from('products').select('*'),
+                fetchAllPaginated('pagos', prevStartStr && endDate
+                    ? (q) => q.gte('fecha', prevStartStr).lte('fecha', endDate + 'T23:59:59.999Z')
+                    : undefined)
+            ]);
 
-        if (errP || errS || errProd || errPag) {
-            console.error("Error fetching stats data:", { errP, errS, errProd, errPag });
+            if (sociosRes.error || productosRes.error) {
+                console.error("Error fetching stats data:", { errS: sociosRes.error, errProd: productosRes.error });
+                throw new Error("Error al obtener datos para estadísticas");
+            }
+
+            return {
+                pedidos: pedidos.map(mapPedidoFromDB),
+                socios: sociosRes.data || [],
+                productos: (productosRes.data || []).map(mapProductFromDB),
+                pagos
+            };
+        } catch (err) {
+            console.error("Error fetching stats data:", err);
             throw new Error("Error al obtener datos para estadísticas");
         }
-
-        return {
-            pedidos: pedidos.map(mapPedidoFromDB),
-            socios,
-            productos: productos.map(mapProductFromDB),
-            pagos
-        };
     },
 
     getPagosBySocioAndMonth: async (socioId: string, month: string): Promise<Pago[]> => {

@@ -1287,22 +1287,49 @@ export default function SocioDetailsPage() {
     };
 
     const handleSaveSection = async () => {
-        if (!socio) return;
+        if (!socio || !editingSection) return;
         setSaving(true);
         try {
-            let payload: Partial<Socio> & { updated_at?: string } = socio;
-            if (editingSection === 'admin') {
-                payload = {
-                    envios_habilitados: Boolean(socio.envios_habilitados),
-                    bloqueado: Boolean(socio.bloqueado),
-                    motivo_bloqueo: socio.bloqueado ? (socio.motivo_bloqueo || '') : '',
-                    updated_at: (socio as any).updated_at,
+            const sectionUpdates: Partial<Socio> & { expected_updated_at?: string } = {
+                expected_updated_at: (originalSocio as any)?.updated_at
+            };
+
+            if (editingSection === 'personal') {
+                sectionUpdates.nombre = socio.nombre;
+                sectionUpdates.apellido = socio.apellido;
+                sectionUpdates.dni = socio.dni;
+                sectionUpdates.telefono = socio.telefono;
+                sectionUpdates.email = socio.email;
+                sectionUpdates.fechaNacimiento = socio.fechaNacimiento;
+            } else if (editingSection === 'medico') {
+                sectionUpdates.medicoNombre = socio.medicoNombre;
+                sectionUpdates.medicoMatricula = socio.medicoMatricula;
+                sectionUpdates.diagnosticoPrincipal = socio.diagnosticoPrincipal;
+            } else if (editingSection === 'domicilio') {
+                sectionUpdates.direccion = socio.direccion;
+                sectionUpdates.localidad = socio.localidad;
+            } else if (editingSection === 'admin') {
+                sectionUpdates.ordenLibro = socio.ordenLibro;
+                sectionUpdates.actaNumero = socio.actaNumero;
+                sectionUpdates.fechaIngresoOng = socio.fechaIngresoOng;
+                if (user?.rol === 'admin') sectionUpdates.rol = socio.rol;
+                sectionUpdates.status = socio.status;
+                sectionUpdates.bloqueado = Boolean(socio.bloqueado);
+                sectionUpdates.motivo_bloqueo = socio.bloqueado ? (socio.motivo_bloqueo || '') : null as any;
+                sectionUpdates.envios_habilitados = Boolean(socio.envios_habilitados);
+            } else if (editingSection === 'reprocann') {
+                sectionUpdates.reprocann = {
+                    numeroTramite: socio.reprocann?.numeroTramite,
+                    fechaAlta: socio.reprocann?.fechaAlta,
+                    fechaVencimiento: socio.reprocann?.fechaVencimiento,
+                    estado: socio.reprocann?.estado,
                 };
             }
-            const savedSocio = await StoreService.updateSocio(socio.id, payload);
-            const nextSocio = savedSocio ? { ...socio, ...savedSocio, documentacion: socio.documentacion } : socio;
+
+            const saved = await StoreService.updateSocio(socio.id, sectionUpdates);
+            const nextSocio = saved ? { ...socio, ...saved, documentacion: socio.documentacion } : socio;
             setSocio(nextSocio);
-            setOriginalSocio(JSON.parse(JSON.stringify(nextSocio))); // Update snapshot
+            setOriginalSocio(JSON.parse(JSON.stringify(nextSocio))); // Sync snapshot with persisted server response
             setEditingSection(null);
             updateUrl({ section: null });
             alert('Cambios guardados correctamente');

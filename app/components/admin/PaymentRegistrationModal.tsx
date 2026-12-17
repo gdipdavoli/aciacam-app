@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { StoreService } from '@/services/storeService';
 import { OrderItem, OrderStatus, OrderType, Producto, PagoConcepto } from '@/types';
 import { isOilProduct, resolveOrderTotal } from '@/app/lib/order-pricing';
+import { isOrderStateConflictError } from '@/app/lib/order-state-errors';
 import { X, Plus, Trash2, ShieldAlert, Loader2, Landmark, CreditCard, Coins, Gift } from 'lucide-react';
 
 interface PaymentLine {
@@ -21,6 +22,7 @@ interface PaymentRegistrationModalProps {
         donationReason?: string,
         commandId?: string
     ) => Promise<void>;
+    onOrderStateConflict?: () => Promise<void> | void;
     orderItems: OrderItem[];
     socioName: string;
     orderSummary?: {
@@ -62,7 +64,8 @@ export default function PaymentRegistrationModal({
     onConfirm,
     orderItems,
     socioName,
-    orderSummary
+    orderSummary,
+    onOrderStateConflict
 }: PaymentRegistrationModalProps) {
     const [products, setProducts] = useState<Producto[]>([]);
     const [aportePorGramo, setAportePorGramo] = useState<number>(10000);
@@ -212,7 +215,15 @@ export default function PaymentRegistrationModal({
             onClose();
         } catch (error: any) {
             console.error("Error in PaymentRegistrationModal confirm:", error);
-            alert(error.message || "Hubo un error al confirmar la entrega.");
+            alert(error?.message || "Hubo un error al confirmar la entrega.");
+            if (isOrderStateConflictError(error)) {
+                attemptCommandIdsRef.current.clear();
+                try {
+                    await onOrderStateConflict?.();
+                } finally {
+                    onClose();
+                }
+            }
         } finally {
             setSubmitting(false);
         }

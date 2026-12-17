@@ -105,6 +105,19 @@ export default function OrderDetailsPage() {
     const confirmStatusChange = async () => {
         if (order && pendingStatus) {
             if (pendingStatus === 'entregado' || pendingStatus === 'retirado') {
+                const check = await StoreService.checkOrderBeforeDeliveryModal(order.id, order.estado);
+                if (!check.ok) {
+                    alert(check.reason);
+                    setShowStatusConfirm(false);
+                    setPendingStatus(null);
+                    updateUrl({ statusConfirm: null, pendingStatus: null });
+                    if (check.freshOrder) setOrder(check.freshOrder);
+                    return;
+                }
+                if (check.statusChanged && check.message) {
+                    alert(check.message);
+                }
+                setOrder(check.freshOrder);
                 setShowPaymentModal(true);
                 setShowStatusConfirm(false);
                 updateUrl({ statusConfirm: null });
@@ -717,6 +730,12 @@ export default function OrderDetailsPage() {
                             setPendingStatus(null);
                         }}
                         onConfirm={handlePaymentConfirm}
+                        onOrderStateConflict={async () => {
+                            const fresh = await StoreService.getPedidoById(order.id);
+                            if (fresh) setOrder(fresh);
+                            setPendingStatus(null);
+                            updateUrl({ statusConfirm: null, pendingStatus: null });
+                        }}
                         orderItems={order.items}
                         socioName={socio ? `${socio.nombre} ${socio.apellido}` : 'Socio'}
                         orderSummary={{

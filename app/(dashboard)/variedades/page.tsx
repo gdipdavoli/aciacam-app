@@ -4,6 +4,7 @@ import React, { useEffect, useState, useMemo } from 'react';
 import { StoreService } from '@/services/storeService';
 import { Producto } from '@/types';
 import ProductCard from '@/app/components/products/ProductCard';
+import MonthlyDispensationCard from '@/app/components/socio/MonthlyDispensationCard';
 import { Search, Leaf, ShieldAlert, SlidersHorizontal } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 
@@ -80,6 +81,10 @@ export default function VariedadesPage() {
                     Explora nuestras variedades disponibles y seleccioná las opciones para tu solicitud de provisión mensual.
                 </p>
             </div>
+
+            {!user?.bloqueado && user?.rol === 'socio' && (
+                <MonthlyDispensationCard socioId={user.id} compact />
+            )}
 
             {/* Rendering Catalog or Blocked State or Empty State */}
             {loading ? (

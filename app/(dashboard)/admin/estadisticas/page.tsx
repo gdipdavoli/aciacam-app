@@ -2,6 +2,11 @@
 
 import React, { useEffect, useState, useMemo } from 'react';
 import { StoreService } from '@/services/storeService';
+import {
+    DELIVERED_DISPENSATION_STATUSES,
+    extractOrderDispensationUnits,
+    toSanLuisCivilDate,
+} from '@/app/lib/monthly-dispensation';
 import { useAuth } from '@/context/AuthContext';
 import { useRouter } from 'next/navigation';
 import { 
@@ -96,57 +101,60 @@ export default function EstadisticasPage() {
     // --- LÓGICA DE CÁLCULOS ---
 
     const stats = useMemo(() => {
-        const startDate = new Date(dateRange.start);
-        const endDate = new Date(dateRange.end);
-        endDate.setHours(23, 59, 59, 999);
+        const startStr = dateRange.start;
+        const endStr = dateRange.end;
+        const startDate = new Date(`${startStr}T00:00:00-03:00`);
+        const endDate = new Date(`${endStr}T23:59:59.999-03:00`);
 
-        // Filtrar datos por rango seleccionado
-        const filterByRange = (items: any[]) => {
-            return items.filter(item => {
-                const dateToUse = item.fechaRetiroPreferida || item.fechaCreacion || item.fecha;
-                const d = new Date(dateToUse);
-                if (typeof dateToUse === 'string' && dateToUse.length === 10) {
-                    d.setHours(12, 0, 0, 0); 
-                }
-                return d >= startDate && d <= endDate;
-            });
-        };
-
-        const currentRangePedidos = filterByRange(data.pedidos).filter(p => 
-            p.estado !== 'cancelado' && p.estado !== 'pendiente'
+        const productsById = new Map<string, { tipo?: string; peso_gramos?: number; nombre?: string }>(
+            (data.productos || []).map((pr: any) => [
+                String(pr.id),
+                { tipo: pr.tipo, peso_gramos: pr.peso_gramos, nombre: pr.nombre },
+            ])
         );
-        const currentRangePagos = filterByRange(data.pagos);
+
+        const deliveredOrdersAll = (data.pedidos || []).filter((p: any) =>
+            DELIVERED_DISPENSATION_STATUSES.has(String(p.estado || '').toLowerCase())
+        );
+
+        const missingEffectiveDateCount = deliveredOrdersAll.filter(
+            (p: any) => !toSanLuisCivilDate(p.fecha_entrega_efectiva)
+        ).length;
+
+        // Solo entregas efectivas con fecha_entrega_efectiva en zona America/Argentina/San_Luis
+        const currentRangePedidos = deliveredOrdersAll.filter((p: any) => {
+            const effDate = toSanLuisCivilDate(p.fecha_entrega_efectiva);
+            return Boolean(effDate && effDate >= startStr && effDate <= endStr);
+        });
+
+        const filterPagosByRange = (items: any[], sStr: string, eStr: string) =>
+            (items || []).filter((item: any) => {
+                const d = toSanLuisCivilDate(item.fecha || item.created_at);
+                return Boolean(d && d >= sStr && d <= eStr);
+            });
+
+        const currentRangePagos = filterPagosByRange(data.pagos, startStr, endStr);
 
         // Para variaciones, comparamos con el periodo anterior de la misma duración
         const rangeDuration = endDate.getTime() - startDate.getTime();
-        const prevStartDate = new Date(startDate.getTime() - rangeDuration);
-        const prevEndDate = new Date(endDate.getTime() - rangeDuration);
+        const prevStartStr = toSanLuisCivilDate(new Date(startDate.getTime() - rangeDuration - 1000)) || startStr;
+        const prevEndStr = toSanLuisCivilDate(new Date(startDate.getTime() - 1000)) || startStr;
 
-        const filterByPrevRange = (items: any[]) => {
-            return items.filter(item => {
-                const d = new Date(item.fechaCreacion || item.fecha);
-                return d >= prevStartDate && d <= prevEndDate;
-            });
-        };
+        const lastRangePedidos = deliveredOrdersAll.filter((p: any) => {
+            const effDate = toSanLuisCivilDate(p.fecha_entrega_efectiva);
+            return Boolean(effDate && effDate >= prevStartStr && effDate <= prevEndStr);
+        });
+        const lastRangePagos = filterPagosByRange(data.pagos, prevStartStr, prevEndStr);
 
-        const lastRangePedidos = filterByPrevRange(data.pedidos).filter(p => 
-            p.estado !== 'cancelado' && p.estado !== 'pendiente'
+        const getGrams = (pedidos: any[]) =>
+            pedidos.reduce((acc, p) => acc + extractOrderDispensationUnits(p.items, productsById).flowerGrams, 0);
+
+        const totalGrams = Number(getGrams(currentRangePedidos).toFixed(2));
+        const prevTotalGrams = Number(getGrams(lastRangePedidos).toFixed(2));
+        const totalGoteros = currentRangePedidos.reduce(
+            (acc, p) => acc + extractOrderDispensationUnits(p.items, productsById).goterosCount,
+            0
         );
-        const lastRangePagos = filterByPrevRange(data.pagos);
-
-        // Cálculos de Gramos
-        const getGrams = (pedidos: any[]) => {
-            return pedidos.reduce((acc, p) => {
-                const pGrams = p.items.reduce((sum: number, item: any) => {
-                    const prod = data.productos.find(pr => pr.id === item.productoId);
-                    return sum + (item.cantidad * (prod?.peso_gramos || 10));
-                }, 0);
-                return acc + pGrams;
-            }, 0);
-        };
-
-        const totalGrams = getGrams(currentRangePedidos);
-        const prevTotalGrams = getGrams(lastRangePedidos);
         
         // Socios que retiraron
         const currentSociosCount = new Set(currentRangePedidos.map(p => p.socioId)).size;
@@ -168,39 +176,33 @@ export default function EstadisticasPage() {
         
         if (diffDays <= 62) {
             for (let d = new Date(startDate); d <= endDate; d.setDate(d.getDate() + 1)) {
-                const dayStr = d.toISOString().split('T')[0];
+                const dayStr = toSanLuisCivilDate(d) || d.toISOString().split('T')[0];
                 const dayGrams = currentRangePedidos
-                    .filter(p => {
-                        const dateToUse = p.fechaRetiroPreferida || p.fechaCreacion;
-                        return new Date(dateToUse).toISOString().split('T')[0] === dayStr;
-                    })
-                    .reduce((acc, p) => acc + p.items.reduce((sum: number, item: any) => {
-                        const prod = data.productos.find(pr => pr.id === item.productoId);
-                        return sum + (item.cantidad * (prod?.peso_gramos || 10));
-                    }, 0), 0);
+                    .filter(p => toSanLuisCivilDate(p.fecha_entrega_efectiva) === dayStr)
+                    .reduce((acc, p) => acc + extractOrderDispensationUnits(p.items, productsById).flowerGrams, 0);
                 
-                chartData.push({ name: d.getDate().toString() + '/' + (d.getMonth()+1), actual: dayGrams });
+                chartData.push({ name: dayStr.slice(8, 10) + '/' + dayStr.slice(5, 7), actual: Number(dayGrams.toFixed(2)) });
             }
         } else {
             const months: Record<string, number> = {};
             currentRangePedidos.forEach(p => {
-                const m = new Date(p.fechaCreacion).toLocaleString('default', { month: 'short' });
-                const g = p.items.reduce((sum: number, item: any) => {
-                    const prod = data.productos.find(pr => pr.id === item.productoId);
-                    return sum + (item.cantidad * (prod?.peso_gramos || 10));
-                }, 0);
-                months[m] = (months[m] || 0) + g;
+                const effDate = toSanLuisCivilDate(p.fecha_entrega_efectiva);
+                if (!effDate) return;
+                const m = effDate.slice(0, 7);
+                const g = extractOrderDispensationUnits(p.items, productsById).flowerGrams;
+                months[m] = Number(((months[m] || 0) + g).toFixed(2));
             });
             Object.entries(months).forEach(([name, actual]) => chartData.push({ name, actual }));
         }
 
-        // Variedades dispensadas
+        // Variedades dispensadas (solo flores en gramos; aceites/goteros excluidos de gramos)
         const varietyMap: Record<string, number> = {};
         currentRangePedidos.forEach(p => {
-            p.items.forEach((item: any) => {
-                const prod = data.productos.find(pr => pr.id === item.productoId);
-                const g = item.cantidad * (prod?.peso_gramos || 10);
-                varietyMap[item.productoNombre] = (varietyMap[item.productoNombre] || 0) + g;
+            (p.items || []).forEach((item: any) => {
+                const { flowerGrams } = extractOrderDispensationUnits([item], productsById);
+                if (flowerGrams <= 0) return;
+                const label = item.productoNombre || item.producto?.nombre || productsById.get(String(item.productoId))?.nombre || 'Variedad';
+                varietyMap[label] = Number(((varietyMap[label] || 0) + flowerGrams).toFixed(2));
             });
         });
 
@@ -214,15 +216,12 @@ export default function EstadisticasPage() {
             const socio = data.socios.find(s => s.id === p.socioId);
             const name = socio ? `${socio.nombre} ${socio.apellido}` : 'Desconocido';
             const dni = socio?.dni || '';
-            const g = p.items.reduce((sum: number, item: any) => {
-                const prod = data.productos.find(pr => pr.id === item.productoId);
-                return sum + (item.cantidad * (prod?.peso_gramos || 10));
-            }, 0);
+            const g = extractOrderDispensationUnits(p.items, productsById).flowerGrams;
 
             if (!socioStatsMap[p.socioId]) {
                 socioStatsMap[p.socioId] = { id: p.socioId, name, dni, grams: 0, orders: 0 };
             }
-            socioStatsMap[p.socioId].grams += g;
+            socioStatsMap[p.socioId].grams = Number((socioStatsMap[p.socioId].grams + g).toFixed(2));
             socioStatsMap[p.socioId].orders += 1;
         });
 
@@ -269,6 +268,8 @@ export default function EstadisticasPage() {
         return {
             totalGrams,
             prevTotalGrams,
+            totalGoteros,
+            missingEffectiveDateCount,
             gramsVariation: getVariation(totalGrams, prevTotalGrams),
             currentSociosCount,
             lastSociosCount,
@@ -365,9 +366,22 @@ export default function EstadisticasPage() {
                     value={`${stats.avgGramsPerSocio.toFixed(1)}g`} 
                     icon={BarChart3} 
                     variation={0} 
-                    subtext="gramos por socio activo" 
+                    subtext={`gramos/socio (${stats.totalGoteros} goteros aparte)`} 
                 />
             </div>
+
+            {stats.missingEffectiveDateCount > 0 && (
+                <div className="bg-amber-50 dark:bg-amber-950/20 border border-amber-300 dark:border-amber-800 rounded-2xl p-4 flex items-start gap-3 text-xs text-amber-900 dark:text-amber-200">
+                    <AlertTriangle className="shrink-0 text-amber-600 mt-0.5" size={18} />
+                    <div>
+                        <p className="font-bold">Información histórica parcial por entregas sin fecha efectiva</p>
+                        <p className="mt-0.5">
+                            Se detectaron <strong>{stats.missingEffectiveDateCount}</strong> entregas históricas previas sin fecha efectiva de entrega (<code>fecha_entrega_efectiva</code>).
+                            Estos totales reflejan exclusivamente entregas con fecha efectiva verificable en zona San Luis, sin imputar fechas ni estimaciones.
+                        </p>
+                    </div>
+                </div>
+            )}
 
             {/* --- COMPONENTE PRINCIPAL: COMPARATIVA ANUAL DE DISPENSA MENSUAL --- */}
             <AnnualDispensationChart data={data} />
@@ -673,9 +687,9 @@ function AnnualDispensationChart({ data }: { data: { pedidos: any[], productos: 
         yearsSet.add(currentYear - 1);
 
         data.pedidos.forEach(p => {
-            const date = new Date(p.fechaRetiroPreferida || p.fechaCreacion);
-            if (!isNaN(date.getTime())) {
-                yearsSet.add(date.getFullYear());
+            const effDate = toSanLuisCivilDate(p.fecha_entrega_efectiva);
+            if (effDate) {
+                yearsSet.add(Number(effDate.slice(0, 4)));
             }
         });
 
@@ -715,22 +729,28 @@ function AnnualDispensationChart({ data }: { data: { pedidos: any[], productos: 
             uniqueSociosCompare: new Set<string>()
         }));
 
-        // Pedidos completados
-        const validPedidos = data.pedidos.filter(p => p.estado !== 'cancelado' && p.estado !== 'pendiente');
+        const productsById = new Map<string, { tipo?: string; peso_gramos?: number; nombre?: string }>(
+            (data.productos || []).map((pr: any) => [
+                String(pr.id),
+                { tipo: pr.tipo, peso_gramos: pr.peso_gramos, nombre: pr.nombre },
+            ])
+        );
 
-        validPedidos.forEach(p => {
-            const d = new Date(p.fechaRetiroPreferida || p.fechaCreacion);
-            if (isNaN(d.getTime())) return;
+        // Exclusivamente entregas efectivamente realizadas con fecha_entrega_efectiva en San Luis
+        const validPedidos = data.pedidos.filter((p: any) =>
+            DELIVERED_DISPENSATION_STATUSES.has(String(p.estado || '').toLowerCase())
+        );
 
-            const y = d.getFullYear();
-            const m = d.getMonth();
+        validPedidos.forEach((p: any) => {
+            const effDate = toSanLuisCivilDate(p.fecha_entrega_efectiva);
+            if (!effDate) return;
+
+            const y = Number(effDate.slice(0, 4));
+            const m = Number(effDate.slice(5, 7)) - 1;
 
             if (m < 0 || m > 11) return;
 
-            const grams = p.items.reduce((sum: number, item: any) => {
-                const prod = data.productos.find(pr => pr.id === item.productoId);
-                return sum + (item.cantidad * (prod?.peso_gramos || 10));
-            }, 0);
+            const grams = extractOrderDispensationUnits(p.items, productsById).flowerGrams;
 
             if (y === selectedYear) {
                 months[m].selectedGrams += grams;

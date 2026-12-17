@@ -8,8 +8,10 @@ import { OrderType } from '@/types';
 import { useRouter } from 'next/navigation';
 import { Trash2, Plus, Minus, MapPin, CheckCircle, Navigation } from 'lucide-react';
 import { SlotSelector } from '@/app/components/SlotSelector';
+import MonthlyDispensationCard from '@/app/components/socio/MonthlyDispensationCard';
 import { toast } from 'sonner';
 import { calculateCartSummary, getUnitAporte, isOilProduct } from '@/app/lib/order-pricing';
+import { supabase } from '@/services/supabaseClient';
 
 export default function CheckoutPage() {
     const { items, removeItem, itemCount, clearCart, updateQuantity, pesoTotal } = useCart();
@@ -174,7 +176,7 @@ export default function CheckoutPage() {
             }));
             const cartSummary = calculateCartSummary(itemsWithSnapshot, globalConfigs.aporte_por_gramo);
 
-            await StoreService.createPedido(user.id, itemsWithSnapshot, orderType, {
+            const createdOrder = await StoreService.createPedido(user.id, itemsWithSnapshot, orderType, {
                 observaciones: finalObservaciones,
                 direccionEntrega: orderType === 'delivery' ? direccion : undefined,
                 localidad: orderType === 'delivery' ? localidad : undefined,
@@ -185,6 +187,10 @@ export default function CheckoutPage() {
                 created_by_user_id: user.auth_user_id || user.userId,
                 idempotency_key: checkoutIdempotencyKeyRef.current || undefined
             });
+
+            if (createdOrder?.id) {
+                // Orden registrada
+            }
 
             if (orderType === 'delivery' && guardarPerfil) {
                 try {
@@ -279,6 +285,7 @@ export default function CheckoutPage() {
                                     </div>
                                 </div>
                             )}
+
                         </div>
 
                         <button
@@ -291,7 +298,11 @@ export default function CheckoutPage() {
                 </div>
             )}
 
-            <h1 style={{ marginBottom: '2rem', fontSize: '2rem' }}>Solicitud Mensual</h1>
+            <h1 style={{ marginBottom: '1.25rem', fontSize: '2rem' }}>Solicitud Mensual</h1>
+
+            <div style={{ marginBottom: '1.5rem' }}>
+                <MonthlyDispensationCard socioId={user?.id} cartFlowerGrams={pesoTotal} />
+            </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-[1fr_350px] gap-8 items-start">
 

@@ -13,7 +13,17 @@ function getSupabaseAdmin(): SupabaseClient {
     return _adminClient;
 }
 
-const ALLOWED_SOCIO_COLUMNS = 'id, auth_user_id, nombre, apellido, dni, email, telefono, domicilio, localidad, fecha_nacimiento, rol, status, fecha_ingreso_ong, envios_habilitados, bloqueado, motivo_bloqueo, reprocann_num_tramite, reprocann_fecha_alta, reprocann_fecha_vencimiento, reprocann_tipo, medico_nombre, medico_matricula, diagnostico, created_at, updated_at, onboarding_completed_at, terms_accepted_at';
+const ALLOWED_SOCIO_COLUMNS = 'id, auth_user_id, nombre, apellido, dni, email, telefono, domicilio, localidad, fecha_nacimiento, rol, status, orden_libro, acta_numero, fecha_ingreso_ong, envios_habilitados, bloqueado, motivo_bloqueo, reprocann_num_tramite, reprocann_fecha_alta, reprocann_fecha_vencimiento, reprocann_estado, reprocann_tipo, medico_nombre, medico_matricula, diagnostico, created_at, updated_at, onboarding_completed_at, terms_accepted_at';
+const ALLOWED_SOCIO_KEYS = ALLOWED_SOCIO_COLUMNS.split(',').map((s) => s.trim());
+
+function pickAllowedSocioColumns(row: Record<string, any> | null | undefined): Record<string, any> {
+    if (!row) return {};
+    const out: Record<string, any> = {};
+    for (const k of ALLOWED_SOCIO_KEYS) {
+        if (k in row) out[k] = row[k];
+    }
+    return out;
+}
 
 export async function GET(
     request: Request,
@@ -33,10 +43,10 @@ export async function GET(
             return NextResponse.json({ error: 'Identificador inválido' }, { status: 400 });
         }
 
-        // Fetch socio explicitly from public.socios with curated allowed columns
+        // Fetch socio explicitly from public.socios and project curated allowed columns
         const { data: socio, error } = await supabaseAdmin
             .from('socios')
-            .select(ALLOWED_SOCIO_COLUMNS)
+            .select('*')
             .eq('id', id)
             .single();
 
@@ -44,7 +54,7 @@ export async function GET(
             return NextResponse.json({ error: 'Socio not found' }, { status: 404 });
         }
 
-        const socioData = socio as unknown as Record<string, any>;
+        const socioData = pickAllowedSocioColumns(socio as unknown as Record<string, any>);
 
         // Access check: only owner or staff/admin
         if (socioData.auth_user_id !== caller.id && !await hasStaffRole(caller, supabaseAdmin)) {
@@ -85,10 +95,9 @@ export async function PATCH(
 
         const { data: currentRow, error: currentErr } = await supabaseAdmin
             .from('socios')
-            .select(ALLOWED_SOCIO_COLUMNS)
+            .select('*')
             .eq('id', id)
             .maybeSingle();
-
         if (currentErr) {
             return NextResponse.json({ error: currentErr.message }, { status: 500 });
         }
@@ -103,6 +112,12 @@ export async function PATCH(
             );
         }
 
+        const { data: callerSocio } = await supabaseAdmin
+            .from('socios')
+            .select('rol')
+            .eq('auth_user_id', access.user!.id)
+            .maybeSingle();
+        const callerRole = (callerSocio?.rol || (access.user as any)?.user_metadata?.rol || 'staff').toLowerCase();
         const allowedUpdates: any = {};
 
         if (body.nombre !== undefined) allowedUpdates.nombre = String(body.nombre ?? '').trim();
@@ -112,25 +127,87 @@ export async function PATCH(
         if (body.email !== undefined) allowedUpdates.email = String(body.email ?? '').trim().toLowerCase();
         if (body.domicilio !== undefined || body.direccion !== undefined) {
             const rawDom = body.domicilio !== undefined ? body.domicilio : body.direccion;
-            allowedUpdates.domicilio = rawDom ? String(rawDom).trim() : null;
+            allowedUpdates.domicilio = rawDom === null || String(rawDom).trim() === '' ? null : String(rawDom).trim();
         }
-        if (body.localidad !== undefined) allowedUpdates.localidad = body.localidad ? String(body.localidad).trim() : null;
+        if (body.localidad !== undefined) {
+            allowedUpdates.localidad = body.localidad === null || String(body.localidad).trim() === '' ? null : String(body.localidad).trim();
+        }
         if (body.envios_habilitados !== undefined) allowedUpdates.envios_habilitados = Boolean(body.envios_habilitados);
 
         if (body.bloqueado !== undefined) {
             if (typeof body.bloqueado !== 'boolean') {
-                return NextResponse.json({ error: 'Valor inválido para bloqueo preventivo' }, { status: 400 });
+                return NextResponse.json({ error: 'El campo bloqueado debe ser booleano' }, { status: 400 });
             }
             allowedUpdates.bloqueado = body.bloqueado;
+            if (body.bloqueado === false && body.motivo_bloqueo === undefined) {
+                allowedUpdates.motivo_bloqueo = null;
+            }
         }
         if (body.motivo_bloqueo !== undefined) {
-            const rawMotivo = body.motivo_bloqueo === null ? '' : String(body.motivo_bloqueo).trim();
-            allowedUpdates.motivo_bloqueo = rawMotivo === '' ? null : rawMotivo;
+            allowedUpdates.motivo_bloqueo = body.motivo_bloqueo === null || String(body.motivo_bloqueo).trim() === ''
+                ? null
+                : String(body.motivo_bloqueo).trim().slice(0, 1000);
+        }
+
+        if (body.orden_libro !== undefined) {
+            if (body.orden_libro === null || body.orden_libro === '') {
+                allowedUpdates.orden_libro = null;
+            } else {
+                const parsed = Number(body.orden_libro);
+                if (!Number.isInteger(parsed) || parsed < 0) {
+                    return NextResponse.json({ error: 'Nº Orden Libro inválido' }, { status: 400 });
+                }
+                allowedUpdates.orden_libro = parsed;
+            }
+        }
+        if (body.acta_numero !== undefined) {
+            if (body.acta_numero === null || body.acta_numero === '') {
+                allowedUpdates.acta_numero = null;
+            } else {
+                const parsed = Number(body.acta_numero);
+                if (!Number.isInteger(parsed) || parsed < 0) {
+                    return NextResponse.json({ error: 'Nº Acta inválido' }, { status: 400 });
+                }
+                allowedUpdates.acta_numero = parsed;
+            }
+        }
+        if (body.fecha_ingreso_ong !== undefined) {
+            const rawIngreso = body.fecha_ingreso_ong === null ? '' : String(body.fecha_ingreso_ong).trim();
+            if (!rawIngreso) {
+                allowedUpdates.fecha_ingreso_ong = null;
+            } else {
+                if (!isValidCalendarDate(rawIngreso)) {
+                    return NextResponse.json({ error: 'La fecha de ingreso a la ONG no es válida' }, { status: 400 });
+                }
+                allowedUpdates.fecha_ingreso_ong = rawIngreso;
+            }
+        }
+
+        if (body.rol !== undefined) {
+            const nextRol = String(body.rol).trim().toLowerCase();
+            if (!['socio', 'staff', 'admin'].includes(nextRol)) {
+                return NextResponse.json({ error: 'Rol inválido' }, { status: 400 });
+            }
+            if (nextRol !== currentRow.rol && callerRole !== 'admin') {
+                return NextResponse.json({ error: 'Solo un administrador puede modificar roles de usuario' }, { status: 403 });
+            }
+            allowedUpdates.rol = nextRol;
+        }
+
+        if (body.status !== undefined) {
+            const nextStatus = String(body.status).trim().toLowerCase();
+            if (!['draft', 'ready_to_invite', 'invited', 'active', 'suspended'].includes(nextStatus)) {
+                return NextResponse.json({ error: 'Estado institucional inválido' }, { status: 400 });
+            }
+            if (nextStatus !== currentRow.status && callerRole !== 'admin') {
+                return NextResponse.json({ error: 'Solo un administrador puede modificar el estado institucional' }, { status: 403 });
+            }
+            allowedUpdates.status = nextStatus;
         }
 
         if (body.fecha_nacimiento !== undefined || body.fechaNacimiento !== undefined) {
-            const rawDate = (body.fecha_nacimiento || body.fechaNacimiento || '').trim();
-            if (rawDate === '' || rawDate === null) {
+            const rawDate = String((body.fecha_nacimiento !== undefined ? body.fecha_nacimiento : body.fechaNacimiento) ?? '').trim();
+            if (rawDate === '') {
                 allowedUpdates.fecha_nacimiento = null;
             } else {
                 if (!isValidCalendarDate(rawDate)) {
@@ -147,6 +224,29 @@ export async function PATCH(
         if (body.reprocann_fecha_vencimiento !== undefined) allowedUpdates.reprocann_fecha_vencimiento = body.reprocann_fecha_vencimiento || null;
         if (body.reprocann_tipo !== undefined) {
             allowedUpdates.reprocann_tipo = body.reprocann_tipo ? String(body.reprocann_tipo).trim() : null;
+        }
+        if (body.reprocann_estado !== undefined) {
+            const nextRepEst = body.reprocann_estado === null || String(body.reprocann_estado).trim() === ''
+                ? null
+                : String(body.reprocann_estado).trim().toLowerCase();
+            if (nextRepEst && !['pendiente', 'vigente', 'vencido', 'en_tramite', 'rechazado', 'sin_tramite'].includes(nextRepEst)) {
+                return NextResponse.json({ error: 'Estado REPROCANN inválido' }, { status: 400 });
+            }
+            if (nextRepEst === 'vigente' && currentRow.reprocann_estado !== 'vigente') {
+                const { data: repDoc } = await supabaseAdmin
+                    .from('documentos_socio')
+                    .select('verificacion_estado, fecha_vencimiento')
+                    .eq('socio_id', id)
+                    .eq('tipo', 'reprocann')
+                    .maybeSingle();
+                if (!repDoc || repDoc.verificacion_estado !== 'aprobado') {
+                    return NextResponse.json(
+                        { error: 'No se puede establecer REPROCANN vigente sin un certificado REPROCANN aprobado en Documentación.' },
+                        { status: 400 }
+                    );
+                }
+            }
+            allowedUpdates.reprocann_estado = nextRepEst;
         }
 
         if (body.medico_nombre !== undefined) allowedUpdates.medico_nombre = body.medico_nombre ? String(body.medico_nombre).trim() : null;
@@ -166,9 +266,8 @@ export async function PATCH(
         if (currentRow.updated_at) {
             updateQuery = updateQuery.eq('updated_at', currentRow.updated_at);
         }
-
         const { data: updated, error } = await updateQuery
-            .select(ALLOWED_SOCIO_COLUMNS)
+            .select('*')
             .maybeSingle();
 
         if (error) {
@@ -197,24 +296,23 @@ export async function PATCH(
         const blockChanged = allowedUpdates.bloqueado !== undefined && allowedUpdates.bloqueado !== currentRow.bloqueado;
 
         // Audit log de actualización administrativa (preserva valores anterior y posterior)
-        try {
-            await supabaseAdmin.from('audit_logs').insert({
-                user_id: access.user!.id,
-                action: blockChanged ? (updated.bloqueado ? 'SOCIO_BLOCKED' : 'SOCIO_UNBLOCKED') : 'SOCIO_UPDATED',
-                entity_type: 'socios',
-                entity_id: id,
-                details: {
-                    updated_by: access.user!.email || access.user!.id,
-                    updated_fields: Object.keys(allowedUpdates),
-                    previous_values: previousValues,
-                    new_values: newValues,
-                }
-            });
-        } catch (auditErr) {
+        const { error: auditErr } = await supabaseAdmin.from('audit_logs').insert({
+            user_id: access.user!.id,
+            action: blockChanged ? (updated.bloqueado ? 'SOCIO_BLOCKED' : 'SOCIO_UNBLOCKED') : 'SOCIO_UPDATED',
+            entity_type: 'socios',
+            entity_id: id,
+            details: {
+                updated_by: access.user!.email || access.user!.id,
+                updated_fields: Object.keys(allowedUpdates),
+                previous_values: previousValues,
+                new_values: newValues
+            }
+        });
+        if (auditErr) {
             console.warn('Could not register audit log for socio update:', auditErr);
         }
 
-        return NextResponse.json(updated);
+        return NextResponse.json(pickAllowedSocioColumns(updated));
     } catch (e: any) {
         return NextResponse.json({ error: e.message || 'Error interno' }, { status: 500 });
     }
