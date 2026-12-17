@@ -1421,6 +1421,9 @@ export const StoreService = {
                 medico_matricula: socio.medicoMatricula,
                 diagnostico: socio.diagnosticoPrincipal,
                 fecha_ingreso_ong: socio.fechaIngresoOng,
+                limite_mensual_modo: (socio as any).limite_mensual_modo,
+                limite_mensual_gramos: (socio as any).limite_mensual_gramos,
+                limite_mensual_motivo: (socio as any).limite_mensual_motivo,
                 idempotency_key: idempotencyKey
             };
 
@@ -1525,6 +1528,9 @@ export const StoreService = {
             if (updates.fechaIngresoOng !== undefined) payload.fecha_ingreso_ong = updates.fechaIngresoOng;
             if (updates.rol !== undefined) payload.rol = updates.rol;
             if (updates.status !== undefined) payload.status = updates.status;
+            if ((updates as any).limite_mensual_modo !== undefined) payload.limite_mensual_modo = (updates as any).limite_mensual_modo;
+            if ((updates as any).limite_mensual_gramos !== undefined) payload.limite_mensual_gramos = (updates as any).limite_mensual_gramos;
+            if ((updates as any).limite_mensual_motivo !== undefined) payload.limite_mensual_motivo = (updates as any).limite_mensual_motivo;
             if (updates.reprocann) {
                 if (updates.reprocann.numeroTramite !== undefined) payload.reprocann_num_tramite = updates.reprocann.numeroTramite;
                 if (updates.reprocann.fechaAlta !== undefined) payload.reprocann_fecha_alta = updates.reprocann.fechaAlta;

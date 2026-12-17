@@ -13,7 +13,7 @@ function getSupabaseAdmin(): SupabaseClient {
     return _adminClient;
 }
 
-const ALLOWED_SOCIO_COLUMNS = 'id, auth_user_id, nombre, apellido, dni, email, telefono, domicilio, localidad, fecha_nacimiento, rol, status, orden_libro, acta_numero, fecha_ingreso_ong, envios_habilitados, bloqueado, motivo_bloqueo, reprocann_num_tramite, reprocann_fecha_alta, reprocann_fecha_vencimiento, reprocann_estado, reprocann_tipo, medico_nombre, medico_matricula, diagnostico, created_at, updated_at, onboarding_completed_at, terms_accepted_at';
+const ALLOWED_SOCIO_COLUMNS = 'id, auth_user_id, nombre, apellido, dni, email, telefono, domicilio, localidad, fecha_nacimiento, rol, status, orden_libro, acta_numero, fecha_ingreso_ong, envios_habilitados, bloqueado, motivo_bloqueo, reprocann_num_tramite, reprocann_fecha_alta, reprocann_fecha_vencimiento, reprocann_estado, reprocann_tipo, medico_nombre, medico_matricula, diagnostico, limite_mensual_modo, limite_mensual_gramos, limite_mensual_motivo, limite_mensual_actualizado_at, limite_mensual_actualizado_por, created_at, updated_at, onboarding_completed_at, terms_accepted_at';
 const ALLOWED_SOCIO_KEYS = ALLOWED_SOCIO_COLUMNS.split(',').map((s) => s.trim());
 
 function pickAllowedSocioColumns(row: Record<string, any> | null | undefined): Record<string, any> {
@@ -114,7 +114,7 @@ export async function PATCH(
 
         const { data: callerSocio } = await supabaseAdmin
             .from('socios')
-            .select('rol')
+            .select('id, rol')
             .eq('auth_user_id', access.user!.id)
             .maybeSingle();
         const callerRole = (callerSocio?.rol || (access.user as any)?.user_metadata?.rol || 'staff').toLowerCase();
@@ -253,6 +253,41 @@ export async function PATCH(
         if (body.medico_matricula !== undefined) allowedUpdates.medico_matricula = body.medico_matricula ? String(body.medico_matricula).trim() : null;
         if (body.diagnostico !== undefined) allowedUpdates.diagnostico = body.diagnostico ? String(body.diagnostico).trim() : null;
 
+        if (body.limite_mensual_modo !== undefined || body.limite_mensual_gramos !== undefined) {
+            const nextMode = body.limite_mensual_modo !== undefined
+                ? String(body.limite_mensual_modo).trim().toLowerCase()
+                : (body.limite_mensual_gramos === null ? 'general' : 'individual');
+
+            if (nextMode !== 'general' && nextMode !== 'individual') {
+                return NextResponse.json({ error: 'Modo de límite mensual inválido' }, { status: 400 });
+            }
+
+            allowedUpdates.limite_mensual_modo = nextMode;
+            if (nextMode === 'general') {
+                allowedUpdates.limite_mensual_gramos = null;
+            } else {
+                const parsedLim = Number(body.limite_mensual_gramos);
+                if (!Number.isFinite(parsedLim) || parsedLim <= 0) {
+                    return NextResponse.json({ error: 'El límite mensual individual debe ser mayor a 0 gramos' }, { status: 400 });
+                }
+                allowedUpdates.limite_mensual_gramos = parsedLim;
+            }
+
+            if (body.limite_mensual_motivo !== undefined) {
+                allowedUpdates.limite_mensual_motivo = body.limite_mensual_motivo === null || String(body.limite_mensual_motivo).trim() === ''
+                    ? null
+                    : String(body.limite_mensual_motivo).trim().slice(0, 500);
+            }
+            allowedUpdates.limite_mensual_actualizado_at = new Date().toISOString();
+            allowedUpdates.limite_mensual_actualizado_por = callerSocio?.id || null;
+        } else if (body.limite_mensual_motivo !== undefined) {
+            allowedUpdates.limite_mensual_motivo = body.limite_mensual_motivo === null || String(body.limite_mensual_motivo).trim() === ''
+                ? null
+                : String(body.limite_mensual_motivo).trim().slice(0, 500);
+            allowedUpdates.limite_mensual_actualizado_at = new Date().toISOString();
+            allowedUpdates.limite_mensual_actualizado_por = callerSocio?.id || null;
+        }
+
         if (Object.keys(allowedUpdates).length === 0) {
             return NextResponse.json({ error: 'No se recibieron campos válidos para actualizar' }, { status: 400 });
         }
@@ -294,11 +329,19 @@ export async function PATCH(
             newValues[k] = (updated as any)[k] ?? null;
         }
         const blockChanged = allowedUpdates.bloqueado !== undefined && allowedUpdates.bloqueado !== currentRow.bloqueado;
+        const limitChanged =
+            (allowedUpdates.limite_mensual_modo !== undefined && allowedUpdates.limite_mensual_modo !== currentRow.limite_mensual_modo) ||
+            (allowedUpdates.limite_mensual_gramos !== undefined && Number(allowedUpdates.limite_mensual_gramos) !== Number(currentRow.limite_mensual_gramos));
 
         // Audit log de actualización administrativa (preserva valores anterior y posterior)
         const { error: auditErr } = await supabaseAdmin.from('audit_logs').insert({
             user_id: access.user!.id,
-            action: blockChanged ? (updated.bloqueado ? 'SOCIO_BLOCKED' : 'SOCIO_UNBLOCKED') : 'SOCIO_UPDATED',
+            actor_socio_id: callerSocio?.id || null,
+            action: blockChanged
+                ? (updated.bloqueado ? 'SOCIO_BLOCKED' : 'SOCIO_UNBLOCKED')
+                : limitChanged
+                  ? 'SOCIO_DISPENSATION_LIMIT_UPDATED'
+                  : 'SOCIO_UPDATED',
             entity_type: 'socios',
             entity_id: id,
             details: {

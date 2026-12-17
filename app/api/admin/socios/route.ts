@@ -92,6 +92,9 @@ export async function POST(request: Request) {
             medico_matricula,
             diagnostico,
             fecha_ingreso_ong,
+            limite_mensual_modo,
+            limite_mensual_gramos,
+            limite_mensual_motivo,
             idempotency_key,
             idempotencyKey: bodyIdempotencyKey
         } = body;
@@ -204,6 +207,48 @@ export async function POST(request: Request) {
         if (diagnostico && String(diagnostico).trim()) dbRow.diagnostico = String(diagnostico).trim();
         if (fecha_ingreso_ong && String(fecha_ingreso_ong).trim()) dbRow.fecha_ingreso_ong = String(fecha_ingreso_ong).trim();
 
+        const { data: creatorSocio } = await supabaseAdmin
+            .from('socios')
+            .select('id')
+            .eq('auth_user_id', access.user!.id)
+            .maybeSingle();
+
+        if (limite_mensual_modo !== undefined && limite_mensual_modo !== null && limite_mensual_modo !== '') {
+            const mode = String(limite_mensual_modo).trim().toLowerCase();
+            if (mode !== 'general' && mode !== 'individual') {
+                return NextResponse.json({ error: 'Modo de límite mensual inválido' }, { status: 400 });
+            }
+            dbRow.limite_mensual_modo = mode;
+            if (mode === 'general') {
+                dbRow.limite_mensual_gramos = null;
+            } else {
+                const parsedLim = Number(limite_mensual_gramos);
+                if (!Number.isFinite(parsedLim) || parsedLim <= 0) {
+                    return NextResponse.json({ error: 'El límite mensual individual debe ser mayor a 0 gramos' }, { status: 400 });
+                }
+                dbRow.limite_mensual_gramos = parsedLim;
+            }
+            dbRow.limite_mensual_motivo = limite_mensual_motivo
+                ? String(limite_mensual_motivo).trim().slice(0, 500)
+                : (mode === 'general' ? 'Asignado a límite general en el alta' : 'Límite individual asignado en el alta');
+            dbRow.limite_mensual_actualizado_at = new Date().toISOString();
+            dbRow.limite_mensual_actualizado_por = creatorSocio?.id || null;
+        } else if (limite_mensual_gramos !== undefined && limite_mensual_gramos !== null && limite_mensual_gramos !== '') {
+            const parsedLim = Number(limite_mensual_gramos);
+            if (!Number.isFinite(parsedLim) || parsedLim <= 0) {
+                return NextResponse.json({ error: 'El límite mensual individual debe ser mayor a 0 gramos' }, { status: 400 });
+            }
+            dbRow.limite_mensual_modo = 'individual';
+            dbRow.limite_mensual_gramos = parsedLim;
+            dbRow.limite_mensual_motivo = limite_mensual_motivo
+                ? String(limite_mensual_motivo).trim().slice(0, 500)
+                : 'Límite individual asignado en el alta';
+            dbRow.limite_mensual_actualizado_at = new Date().toISOString();
+            dbRow.limite_mensual_actualizado_por = creatorSocio?.id || null;
+        } else if (creatorSocio?.id) {
+            dbRow.limite_mensual_actualizado_por = creatorSocio.id;
+        }
+
         // 5. Inserción protegida en base de datos
         const { data: newSocio, error: insErr } = await supabaseAdmin
             .from('socios')
@@ -237,6 +282,9 @@ export async function POST(request: Request) {
                     email: newSocio.email,
                     fecha_nacimiento: newSocio.fecha_nacimiento,
                     envios_habilitados: newSocio.envios_habilitados,
+                    limite_mensual_modo: newSocio.limite_mensual_modo ?? null,
+                    limite_mensual_gramos: newSocio.limite_mensual_gramos ?? null,
+                    limite_mensual_motivo: newSocio.limite_mensual_motivo ?? null,
                     created_by_email: access.user!.email,
                     reprocann_num_tramite: newSocio.reprocann_num_tramite
                 }

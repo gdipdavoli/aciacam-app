@@ -57,8 +57,13 @@ export async function POST(
             );
         }
 
-        const [{ data: cfgRows }, { data: socioOrders }, { data: products }] = await Promise.all([
+        const [{ data: cfgRows }, { data: socioRow }, { data: socioOrders }, { data: products }] = await Promise.all([
             supabaseAdmin.from('global_configs').select('key, value'),
+            supabaseAdmin
+                .from('socios')
+                .select('id, limite_mensual_modo, limite_mensual_gramos')
+                .eq('id', order.socio_id)
+                .maybeSingle(),
             supabaseAdmin
                 .from('pedidos')
                 .select('id, estado, archivado, fecha_entrega_efectiva, items')
@@ -76,7 +81,11 @@ export async function POST(
             fallbackProductMap.set(p.id, p);
         }
 
-        const limitResolution = resolveMonthlyLimit({ globalConfigs: cfgObj });
+        const limitResolution = resolveMonthlyLimit({
+            globalConfigs: cfgObj,
+            individualLimitGrams: socioRow?.limite_mensual_gramos,
+            limiteMensualModo: socioRow?.limite_mensual_modo,
+        });
         const summary = computeMonthlyDispensationSummary({
             orders: socioOrders || [],
             limitResolution,

@@ -37,7 +37,7 @@ export async function GET(
 
         const { data: socio, error: socioErr } = await supabaseAdmin
             .from('socios')
-            .select('id, auth_user_id')
+            .select('id, auth_user_id, limite_mensual_modo, limite_mensual_gramos, limite_mensual_motivo, limite_mensual_actualizado_at')
             .eq('id', id)
             .maybeSingle();
 
@@ -73,7 +73,11 @@ export async function GET(
             fallbackProductMap.set(p.id, p);
         }
 
-        const limitResolution = resolveMonthlyLimit({ globalConfigs: cfgObj });
+        const limitResolution = resolveMonthlyLimit({
+            globalConfigs: cfgObj,
+            individualLimitGrams: socio.limite_mensual_gramos,
+            limiteMensualModo: socio.limite_mensual_modo,
+        });
         const summary = computeMonthlyDispensationSummary({
             orders: orders || [],
             limitResolution,

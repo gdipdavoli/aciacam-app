@@ -8,6 +8,7 @@
 export interface MonthlyLimitConfigInput {
     limite_gramos_max?: number | string | null;
     limite_gramos_min?: number | string | null;
+    limite_gramos_nuevos_socios?: number | string | null;
     limite_transitorio_activo?: boolean | string | null;
     limite_transitorio_gramos?: number | string | null;
     limite_transitorio_inicio?: string | null;
@@ -17,7 +18,9 @@ export interface MonthlyLimitConfigInput {
 export interface MonthlyLimitResolution {
     effectiveLimitGrams: number;
     generalLimitGrams: number;
+    individualLimitGrams: number | null;
     membershipLimitGrams: number | null;
+    limitMode: 'individual' | 'membership' | 'general';
     transitory: {
         active: boolean;
         grams: number | null;
@@ -25,7 +28,7 @@ export interface MonthlyLimitResolution {
         endDate: string | null;
         inEffect: boolean;
     };
-    source: 'transitory' | 'membership' | 'general';
+    source: 'transitory' | 'individual' | 'membership' | 'general';
 }
 
 export interface MonthlyDispensationSummary {
@@ -98,12 +101,22 @@ export function getSanLuisMonthBounds(now: Date = new Date()): {
  */
 export function resolveMonthlyLimit(params: {
     globalConfigs?: MonthlyLimitConfigInput | null;
+    individualLimitGrams?: number | null;
+    limiteMensualModo?: 'general' | 'individual' | string | null;
     membershipLimitGrams?: number | null;
     now?: Date;
 }): MonthlyLimitResolution {
     const cfg = params.globalConfigs || {};
     const parsedGeneral = Number(cfg.limite_gramos_max);
     const generalLimitGrams = Number.isFinite(parsedGeneral) && parsedGeneral > 0 ? parsedGeneral : 40;
+
+    const rawInd = params.individualLimitGrams;
+    const parsedInd = rawInd !== undefined && rawInd !== null ? Number(rawInd) : NaN;
+    const useIndividual =
+        params.limiteMensualModo === 'individual' ||
+        (params.limiteMensualModo === undefined || params.limiteMensualModo === null);
+    const individualLimitGrams =
+        useIndividual && Number.isFinite(parsedInd) && parsedInd > 0 ? parsedInd : null;
 
     const membershipLimitGrams =
         params.membershipLimitGrams !== undefined &&
@@ -124,34 +137,41 @@ export function resolveMonthlyLimit(params: {
     const withinEnd = !endDate || todayDate <= endDate;
     const inEffect = Boolean(active && transGrams !== null && withinStart && withinEnd);
 
-    const baseLimitGrams = membershipLimitGrams !== null ? membershipLimitGrams : generalLimitGrams;
+    const limitMode: 'individual' | 'membership' | 'general' =
+        individualLimitGrams !== null
+            ? 'individual'
+            : membershipLimitGrams !== null
+              ? 'membership'
+              : 'general';
+
+    const baseLimitGrams =
+        individualLimitGrams !== null
+            ? individualLimitGrams
+            : membershipLimitGrams !== null
+              ? membershipLimitGrams
+              : generalLimitGrams;
+
     if (inEffect && transGrams !== null) {
         const effectiveLimitGrams = Math.min(baseLimitGrams, transGrams);
         return {
             effectiveLimitGrams,
             generalLimitGrams,
+            individualLimitGrams,
             membershipLimitGrams,
+            limitMode,
             transitory: { active, grams: transGrams, startDate, endDate, inEffect: true },
-            source: effectiveLimitGrams < baseLimitGrams ? 'transitory' : (membershipLimitGrams !== null ? 'membership' : 'general'),
-        };
-    }
-
-    if (membershipLimitGrams !== null) {
-        return {
-            effectiveLimitGrams: membershipLimitGrams,
-            generalLimitGrams,
-            membershipLimitGrams,
-            transitory: { active, grams: transGrams, startDate, endDate, inEffect: false },
-            source: 'membership',
+            source: effectiveLimitGrams < baseLimitGrams ? 'transitory' : limitMode,
         };
     }
 
     return {
-        effectiveLimitGrams: generalLimitGrams,
+        effectiveLimitGrams: baseLimitGrams,
         generalLimitGrams,
-        membershipLimitGrams: null,
+        individualLimitGrams,
+        membershipLimitGrams,
+        limitMode,
         transitory: { active, grams: transGrams, startDate, endDate, inEffect: false },
-        source: 'general',
+        source: limitMode,
     };
 }
 

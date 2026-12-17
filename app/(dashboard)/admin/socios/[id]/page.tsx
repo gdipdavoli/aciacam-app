@@ -1,7 +1,7 @@
 "use client";
 import { DocumentHistory } from "@/components/DocumentHistory";
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter, useParams, useSearchParams, usePathname } from 'next/navigation';
 import { useAuth } from '@/context/AuthContext';
 import { StoreService } from '@/services/storeService';
@@ -16,7 +16,7 @@ import type { TipoDocumento, EstadoVerificacion } from '@/services/documentacion
 import { Socio, Pedido, DocumentoSocio, DocumentacionSocio, EstadoDocumento, Pago, Notificacion } from '@/types';
 import { formatCalendarDate, calculateDaysRemaining, formatTimestamp } from '@/app/lib/date-format';
 import { UnifiedDocumentExtraction, compareIdentityWithTarget } from '@/app/lib/ocr-contract';
-import { ArrowLeft, Save, FileText, Activity, AlertTriangle, CheckCircle, Edit, ExternalLink, X, Upload, Plus, CreditCard, Send, Bell, MessageSquare, Clock, AlertCircle, XCircle, Sparkles, FileUp, CheckSquare } from 'lucide-react';
+import { ArrowLeft, Save, FileText, Activity, AlertTriangle, CheckCircle, Edit, ExternalLink, X, Upload, Plus, CreditCard, Send, Bell, MessageSquare, Clock, AlertCircle, XCircle, Sparkles, FileUp, CheckSquare, Shield } from 'lucide-react';
 
 const DOC_CONFIG: Record<string, { needsFecha: boolean; needsMonto: boolean; hasExpiration: boolean }> = {
     consentimiento: { needsFecha: false, needsMonto: false, hasExpiration: false },
@@ -1053,6 +1053,30 @@ export default function SocioDetailsPage() {
     const [pagos, setPagos] = useState<Pago[]>([]);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
+    const [dispensationSummary, setDispensationSummary] = useState<any>(null);
+
+    const refreshDispensationSummary = useCallback(async (socioId: string) => {
+        try {
+            const { data: { session } } = await supabase.auth.getSession();
+            const headers: Record<string, string> = {};
+            if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
+            const res = await fetch(`/api/socios/${socioId}/monthly-dispensation`, {
+                headers,
+                cache: 'no-store',
+                credentials: 'include',
+            });
+            if (res.ok) {
+                const json = await res.json();
+                setDispensationSummary(json);
+            }
+        } catch (e) {
+            console.warn('Error fetching monthly dispensation summary:', e);
+        }
+    }, []);
+
+    useEffect(() => {
+        if (id) refreshDispensationSummary(id);
+    }, [id, refreshDispensationSummary]);
 
     // New Payment Form State
     const [showPagoForm, setShowPagoForm] = useState(searchParams?.get('pago') === 'true');
@@ -1324,12 +1348,30 @@ export default function SocioDetailsPage() {
                     fechaVencimiento: socio.reprocann?.fechaVencimiento,
                     estado: socio.reprocann?.estado,
                 };
+            } else if (editingSection === 'dispensacion') {
+                const mode = ((socio as any).limite_mensual_modo || ((socio as any).limite_mensual_gramos ? 'individual' : 'general')) as 'general' | 'individual';
+                (sectionUpdates as any).limite_mensual_modo = mode;
+                if (mode === 'general') {
+                    (sectionUpdates as any).limite_mensual_gramos = null;
+                } else {
+                    const parsed = Number((socio as any).limite_mensual_gramos);
+                    if (!Number.isFinite(parsed) || parsed <= 0) {
+                        alert('La cantidad mensual autorizada debe ser mayor a 0 gramos.');
+                        setSaving(false);
+                        return;
+                    }
+                    (sectionUpdates as any).limite_mensual_gramos = parsed;
+                }
+                (sectionUpdates as any).limite_mensual_motivo = (socio as any).limite_mensual_motivo ?? '';
             }
 
             const saved = await StoreService.updateSocio(socio.id, sectionUpdates);
             const nextSocio = saved ? { ...socio, ...saved, documentacion: socio.documentacion } : socio;
             setSocio(nextSocio);
             setOriginalSocio(JSON.parse(JSON.stringify(nextSocio))); // Sync snapshot with persisted server response
+            if (editingSection === 'dispensacion') {
+                await refreshDispensationSummary(socio.id);
+            }
             setEditingSection(null);
             updateUrl({ section: null });
             alert('Cambios guardados correctamente');
@@ -2208,6 +2250,115 @@ export default function SocioDetailsPage() {
                                 </div>
                             </label>
                         </div>
+                    </Section>
+
+                    {/* SECCION D2: CONFIGURACIÓN DE DISPENSACIÓN (MEJ-06) */}
+                    <Section title="Configuración de dispensación" icon={Shield} actions={<SectionEditActions sectionKey="dispensacion" />}>
+                        {(() => {
+                            const currentMode: 'general' | 'individual' =
+                                ((socio as any).limite_mensual_modo === 'individual' ||
+                                    (!(socio as any).limite_mensual_modo && Number((socio as any).limite_mensual_gramos) > 0))
+                                    ? 'individual'
+                                    : 'general';
+                            const effLimit = dispensationSummary?.limitGrams ?? (currentMode === 'individual' ? Number((socio as any).limite_mensual_gramos || 0) : 40);
+                            const dispensed = Number(dispensationSummary?.dispensedGrams ?? 0);
+                            const pending = Number(dispensationSummary?.pendingGrams ?? 0);
+                            const remaining = Number(dispensationSummary?.remainingAfterDispensedGrams ?? Math.max(0, effLimit - dispensed));
+                            const availableWithPending = Number(dispensationSummary?.availableAfterPendingGrams ?? Math.max(0, effLimit - dispensed - pending));
+                            const isEditingDisp = editingSection === 'dispensacion';
+
+                            return (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                                    <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
+                                        <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: isEditingDisp ? 'pointer' : 'default', fontSize: '0.9rem' }}>
+                                            <input
+                                                type="radio"
+                                                name="socioLimiteModo"
+                                                checked={currentMode === 'general'}
+                                                disabled={!isEditingDisp}
+                                                onChange={() => setSocio({ ...socio, limite_mensual_modo: 'general', limite_mensual_gramos: null } as any)}
+                                            />
+                                            Utilizar límite general ({dispensationSummary?.limitResolution?.generalLimitGrams ?? 40}g)
+                                        </label>
+                                        <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: isEditingDisp ? 'pointer' : 'default', fontSize: '0.9rem' }}>
+                                            <input
+                                                type="radio"
+                                                name="socioLimiteModo"
+                                                checked={currentMode === 'individual'}
+                                                disabled={!isEditingDisp}
+                                                onChange={() => setSocio({
+                                                    ...socio,
+                                                    limite_mensual_modo: 'individual',
+                                                    limite_mensual_gramos: (socio as any).limite_mensual_gramos || 20,
+                                                } as any)}
+                                            />
+                                            Utilizar límite individual personalizado
+                                        </label>
+                                    </div>
+
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                        {currentMode === 'individual' && (
+                                            <InputGroup
+                                                label="Cantidad mensual autorizada internamente (g)"
+                                                type="number"
+                                                value={(socio as any).limite_mensual_gramos ?? ''}
+                                                onChange={(v: string) => setSocio({ ...socio, limite_mensual_gramos: v === '' ? null : Number(v) } as any)}
+                                                readOnly={!isEditingDisp}
+                                            />
+                                        )}
+                                        <InputGroup
+                                            label="Motivo de asignación o modificación"
+                                            value={(socio as any).limite_mensual_motivo ?? ''}
+                                            onChange={(v: string) => setSocio({ ...socio, limite_mensual_motivo: v } as any)}
+                                            placeholder="Ej: Indicación médica / Política de incorporación"
+                                            readOnly={!isEditingDisp}
+                                        />
+                                    </div>
+
+                                    <div style={{
+                                        display: 'grid',
+                                        gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
+                                        gap: '0.75rem',
+                                        padding: '0.9rem',
+                                        borderRadius: 'var(--radius)',
+                                        backgroundColor: 'hsl(var(--muted) / 0.15)',
+                                        border: '1px solid hsl(var(--border))'
+                                    }}>
+                                        <div>
+                                            <div style={{ fontSize: '0.75rem', color: 'hsl(var(--muted-foreground))' }}>Límite efectivo actual</div>
+                                            <div style={{ fontWeight: 700, fontSize: '1.05rem' }}>{effLimit} g</div>
+                                        </div>
+                                        <div>
+                                            <div style={{ fontSize: '0.75rem', color: 'hsl(var(--muted-foreground))' }}>Dispensado en el mes</div>
+                                            <div style={{ fontWeight: 700, fontSize: '1.05rem' }}>{dispensed} g</div>
+                                        </div>
+                                        <div>
+                                            <div style={{ fontSize: '0.75rem', color: 'hsl(var(--muted-foreground))' }}>Pendiente de entrega</div>
+                                            <div style={{ fontWeight: 700, fontSize: '1.05rem' }}>{pending} g</div>
+                                        </div>
+                                        <div>
+                                            <div style={{ fontSize: '0.75rem', color: 'hsl(var(--muted-foreground))' }}>Saldo restante</div>
+                                            <div style={{ fontWeight: 700, fontSize: '1.05rem' }}>{remaining} g</div>
+                                        </div>
+                                        <div>
+                                            <div style={{ fontSize: '0.75rem', color: 'hsl(var(--muted-foreground))' }}>Disponible (con pendientes)</div>
+                                            <div style={{ fontWeight: 700, fontSize: '1.05rem' }}>{availableWithPending} g</div>
+                                        </div>
+                                    </div>
+
+                                    {dispensationSummary?.limitResolution?.transitory?.inEffect && (
+                                        <p style={{ fontSize: '0.8rem', color: '#b45309', margin: 0 }}>
+                                            Límite transitorio institucional vigente ({dispensationSummary.limitResolution.transitory.grams}g) actúa como techo común.
+                                        </p>
+                                    )}
+                                    {dispensed > effLimit && (
+                                        <p style={{ fontSize: '0.8rem', color: '#b91c1c', margin: 0 }}>
+                                            El consumo acumulado ({dispensed}g) supera el límite efectivo ({effLimit}g). Se conservan las entregas históricas y quedan restringidas nuevas entregas este mes.
+                                        </p>
+                                    )}
+                                </div>
+                            );
+                        })()}
                     </Section>
 
                     {/* SECCION E: REPROCANN */}

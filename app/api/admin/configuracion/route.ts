@@ -14,6 +14,7 @@ const ALLOWED_KEYS = new Set([
     'aporte_por_gramo',
     'limite_gramos_min',
     'limite_gramos_max',
+    'limite_gramos_nuevos_socios',
     'limite_transitorio_activo',
     'limite_transitorio_gramos',
     'limite_transitorio_inicio',
@@ -84,6 +85,11 @@ export async function POST(request: Request) {
             return NextResponse.json({ error: 'El límite mínimo mensual no puede superar el límite máximo general.' }, { status: 400 });
         }
 
+        const limiteNuevosSocios = Number(merged.limite_gramos_nuevos_socios ?? 20);
+        if (!Number.isFinite(limiteNuevosSocios) || limiteNuevosSocios < 0) {
+            return NextResponse.json({ error: 'El límite predeterminado para nuevos socios debe ser mayor o igual a 0.' }, { status: 400 });
+        }
+
         const transActivo = merged.limite_transitorio_activo === true || merged.limite_transitorio_activo === 'true';
         const transGramos = Number(merged.limite_transitorio_gramos ?? 0);
         if (transActivo && (!Number.isFinite(transGramos) || transGramos <= 0)) {
@@ -110,6 +116,7 @@ export async function POST(request: Request) {
         if ('aporte_por_gramo' in sanitized) normalizedToWrite.aporte_por_gramo = aportePorGramo;
         if ('limite_gramos_min' in sanitized) normalizedToWrite.limite_gramos_min = limiteMin;
         if ('limite_gramos_max' in sanitized) normalizedToWrite.limite_gramos_max = limiteMax;
+        if ('limite_gramos_nuevos_socios' in sanitized) normalizedToWrite.limite_gramos_nuevos_socios = limiteNuevosSocios;
         if ('limite_transitorio_activo' in sanitized) normalizedToWrite.limite_transitorio_activo = transActivo;
         if ('limite_transitorio_gramos' in sanitized) normalizedToWrite.limite_transitorio_gramos = transGramos;
         if ('limite_transitorio_inicio' in sanitized) normalizedToWrite.limite_transitorio_inicio = transInicio;

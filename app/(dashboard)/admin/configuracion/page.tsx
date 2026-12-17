@@ -14,6 +14,7 @@ export default function ConfiguracionPage() {
         aporte_por_gramo: 10000,
         limite_gramos_max: 40,
         limite_gramos_min: 5,
+        limite_gramos_nuevos_socios: 20,
         limite_transitorio_activo: false,
         limite_transitorio_gramos: 40,
         limite_transitorio_inicio: '',
@@ -57,6 +58,7 @@ export default function ConfiguracionPage() {
             const aporte = Number(configs.aporte_por_gramo);
             const minG = Number(configs.limite_gramos_min);
             const maxG = Number(configs.limite_gramos_max);
+            const newSocioG = Number(configs.limite_gramos_nuevos_socios ?? 20);
             const transActive = configs.limite_transitorio_activo === true || configs.limite_transitorio_activo === 'true';
             const transG = Number(configs.limite_transitorio_gramos);
             const transInicio = String(configs.limite_transitorio_inicio || '').trim();
@@ -66,6 +68,7 @@ export default function ConfiguracionPage() {
             if (!Number.isFinite(minG) || minG < 0) throw new Error('El límite mínimo mensual debe ser mayor o igual a 0.');
             if (!Number.isFinite(maxG) || maxG <= 0) throw new Error('El límite máximo mensual general debe ser mayor a 0.');
             if (minG > maxG) throw new Error('El límite mínimo mensual no puede superar el límite máximo general.');
+            if (!Number.isFinite(newSocioG) || newSocioG < 0) throw new Error('El límite predeterminado para nuevos socios debe ser mayor o igual a 0.');
             if (transActive && (!Number.isFinite(transG) || transG <= 0)) {
                 throw new Error('El límite transitorio debe ser mayor a 0 gramos cuando está activo.');
             }
@@ -175,6 +178,19 @@ export default function ConfiguracionPage() {
                                     className="w-full p-3 rounded-lg border border-input bg-background focus:ring-2 focus:ring-primary focus:outline-none transition-all"
                                     min="1"
                                 />
+                            </div>
+                            <div>
+                                <label className="block text-sm font-medium mb-2">Límite mensual predeterminado para nuevos socios (gramos)</label>
+                                <input
+                                    type="number"
+                                    value={configs.limite_gramos_nuevos_socios ?? 20}
+                                    onChange={(e) => handleChange('limite_gramos_nuevos_socios', e.target.value)}
+                                    className="w-full p-3 rounded-lg border border-input bg-background focus:ring-2 focus:ring-primary focus:outline-none transition-all"
+                                    min="0"
+                                />
+                                <p className="mt-1.5 text-xs text-muted-foreground">
+                                    Se precarga automáticamente en futuras altas. No modifica retroactivamente a socios existentes.
+                                </p>
                             </div>
 
                             <div className="pt-3 border-t border-border space-y-3">

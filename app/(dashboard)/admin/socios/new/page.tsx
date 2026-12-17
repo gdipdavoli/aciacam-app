@@ -109,6 +109,11 @@ interface FormData {
     medicoMatricula: string;
     diagnosticoPrincipal: string;
 
+    // Configuración de dispensación (MEJ-06)
+    limiteMensualModo: 'individual' | 'general';
+    limiteMensualGramos: string;
+    limiteMensualMotivo: string;
+
     // Metadatos de origen
     fuenteExtraccion?: string;
     camposExtraidos?: string[];
@@ -136,6 +141,10 @@ const INITIAL_FORM: FormData = {
     medicoMatricula: '',
     diagnosticoPrincipal: '',
 
+    limiteMensualModo: 'individual',
+    limiteMensualGramos: '20',
+    limiteMensualMotivo: 'Límite predeterminado de incorporación',
+
     fuenteExtraccion: undefined,
     camposExtraidos: []
 };
@@ -158,6 +167,25 @@ export default function NewSocioWizardPage() {
     const [extractionSummary, setExtractionSummary] = useState<UnifiedDocumentExtraction | null>(null);
     const [conflicts, setConflicts] = useState<DocumentConflict[]>([]);
     const [manuallyEditedFields, setManuallyEditedFields] = useState<Set<string>>(new Set());
+    const [dispensationDefaults, setDispensationDefaults] = useState<{ general: number; newSocio: number }>({ general: 40, newSocio: 20 });
+
+    useEffect(() => {
+        StoreService.getGlobalConfigs()
+            .then((cfg) => {
+                const general = Number(cfg.limite_gramos_max || 40);
+                const newSocio = cfg.limite_gramos_nuevos_socios !== undefined ? Number(cfg.limite_gramos_nuevos_socios) : 20;
+                const safeGeneral = Number.isFinite(general) && general > 0 ? general : 40;
+                const safeNew = Number.isFinite(newSocio) && newSocio >= 0 ? newSocio : 20;
+                setDispensationDefaults({ general: safeGeneral, newSocio: safeNew });
+                setFormData((prev) => ({
+                    ...prev,
+                    limiteMensualModo: safeNew > 0 ? 'individual' : 'general',
+                    limiteMensualGramos: safeNew > 0 ? String(safeNew) : '',
+                    limiteMensualMotivo: safeNew > 0 ? 'Límite predeterminado de incorporación' : '',
+                }));
+            })
+            .catch(() => {});
+    }, []);
     const [previewDoc, setPreviewDoc] = useState<{ name: string; url: string; isPdf: boolean } | null>(null);
 
     const [loading, setLoading] = useState(false);
@@ -758,7 +786,10 @@ export default function NewSocioWizardPage() {
                     medicoNombre: formData.medicoNombre.trim() || undefined,
                     medicoMatricula: formData.medicoMatricula.trim() || undefined,
                     diagnosticoPrincipal: formData.diagnosticoPrincipal.trim() || undefined,
-                });
+                    limite_mensual_modo: formData.limiteMensualModo,
+                    limite_mensual_gramos: formData.limiteMensualModo === 'individual' ? Number(formData.limiteMensualGramos) : null,
+                    limite_mensual_motivo: formData.limiteMensualMotivo.trim() || undefined,
+                } as any);
 
                 if (!newSocio?.id) {
                     throw new Error("No se pudo obtener el identificador del nuevo socio registrado");
@@ -1999,6 +2030,78 @@ export default function NewSocioWizardPage() {
                                 <label htmlFor="enviosHabilitados" style={{ fontSize: '0.85rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                                     <Truck size={16} /> <strong>Habilitar servicio de delivery / envíos</strong> (activado por defecto)
                                 </label>
+                            </div>
+
+                            {/* Configuración de dispensación (MEJ-06) */}
+                            <div style={{
+                                padding: '1rem',
+                                borderRadius: 'var(--radius)',
+                                border: '1px solid hsl(var(--border))',
+                                backgroundColor: 'hsl(var(--muted) / 0.1)',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '0.75rem'
+                            }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                                    <strong style={{ fontSize: '0.9rem' }}>Configuración de dispensación</strong>
+                                    <span style={{ fontSize: '0.78rem', color: 'hsl(var(--muted-foreground))' }}>
+                                        Predeterminado altas: {dispensationDefaults.newSocio}g · General: {dispensationDefaults.general}g
+                                    </span>
+                                </div>
+                                <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+                                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem', cursor: 'pointer' }}>
+                                        <input
+                                            type="radio"
+                                            name="limiteMensualModo"
+                                            checked={formData.limiteMensualModo === 'individual'}
+                                            onChange={() => {
+                                                handleChange('limiteMensualModo', 'individual');
+                                                if (!formData.limiteMensualGramos) {
+                                                    handleChange('limiteMensualGramos', String(dispensationDefaults.newSocio || 20));
+                                                }
+                                            }}
+                                        />
+                                        Utilizar límite individual personalizado
+                                    </label>
+                                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem', cursor: 'pointer' }}>
+                                        <input
+                                            type="radio"
+                                            name="limiteMensualModo"
+                                            checked={formData.limiteMensualModo === 'general'}
+                                            onChange={() => handleChange('limiteMensualModo', 'general')}
+                                        />
+                                        Utilizar límite general ({dispensationDefaults.general}g)
+                                    </label>
+                                </div>
+                                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.75rem' }}>
+                                    {formData.limiteMensualModo === 'individual' && (
+                                        <div>
+                                            <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 500, marginBottom: '0.25rem' }}>
+                                                Cantidad mensual autorizada (gramos)
+                                            </label>
+                                            <input
+                                                type="number"
+                                                min="1"
+                                                step="1"
+                                                value={formData.limiteMensualGramos}
+                                                onChange={(e) => handleChange('limiteMensualGramos', e.target.value)}
+                                                style={{ width: '100%', padding: '0.5rem 0.75rem', borderRadius: 'var(--radius)', border: '1px solid hsl(var(--border))' }}
+                                            />
+                                        </div>
+                                    )}
+                                    <div>
+                                        <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 500, marginBottom: '0.25rem' }}>
+                                            Motivo de asignación
+                                        </label>
+                                        <input
+                                            type="text"
+                                            value={formData.limiteMensualMotivo}
+                                            onChange={(e) => handleChange('limiteMensualMotivo', e.target.value)}
+                                            placeholder="Ej: Límite predeterminado de incorporación"
+                                            style={{ width: '100%', padding: '0.5rem 0.75rem', borderRadius: 'var(--radius)', border: '1px solid hsl(var(--border))' }}
+                                        />
+                                    </div>
+                                </div>
                             </div>
                         </div>
 
