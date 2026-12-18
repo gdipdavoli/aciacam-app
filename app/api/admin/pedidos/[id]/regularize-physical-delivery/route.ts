@@ -10,6 +10,65 @@ const supabaseAdmin = createClient(
     { auth: { autoRefreshToken: false, persistSession: false } }
 );
 
+function normalizeUtf8Mojibake(input: string): string {
+    if (!input) return input;
+    if (/Ã[\u0080-\u00BF]/.test(input)) {
+        try {
+            const decoded = Buffer.from(input, 'latin1').toString('utf8');
+            if (decoded && !decoded.includes('\uFFFD')) {
+                return decoded;
+            }
+        } catch {
+            // fallback to original string
+        }
+    }
+    return input;
+}
+
+function formatRegularizeErrorMessage(rawMessage: string): string {
+    const clean = normalizeUtf8Mojibake(rawMessage || '').trim();
+    if (!clean) return 'No se pudo registrar la entrega realizada.';
+
+    if (/INVALID_STATE_TRANSITION/i.test(clean)) {
+        return 'El estado actual del pedido no admite esta transición. Verificá que el pedido siga pendiente o en curso e intentá nuevamente.';
+    }
+    if (/INVALID_ORDER_TYPE_FOR_STATUS/i.test(clean)) {
+        return 'El estado de finalización no coincide con el tipo de pedido (delivery o retiro en sede).';
+    }
+    if (/ORDER_ALREADY_REGULARIZED_OR_FINALIZED/i.test(clean)) {
+        return 'Este pedido ya fue entregado o regularizado anteriormente.';
+    }
+    if (/ORDER_CANCELLED_FORBIDDEN/i.test(clean)) {
+        return 'No se puede regularizar un pedido que fue cancelado.';
+    }
+    if (/ORDER_TERMINAL_IMMUTABLE/i.test(clean)) {
+        return 'El pedido ya se encuentra en un estado cerrado y no admite cambios.';
+    }
+    if (/DUPLICATE_REVIEW_REQUIRED/i.test(clean)) {
+        return 'Se detectaron entregas coincidentes en ±24 horas; debés confirmar expresamente que las revisaste y que no es un duplicado.';
+    }
+    if (/INVALID_PHYSICAL_DATE_BEFORE_ORDER_CREATED/i.test(clean)) {
+        return 'La fecha real de entrega no puede ser anterior a la fecha de creación del pedido.';
+    }
+    if (/INVALID_PHYSICAL_DATE/i.test(clean)) {
+        return 'La fecha real de entrega ingresada no es válida o es futura.';
+    }
+    if (/INVALID_REASON/i.test(clean)) {
+        return 'El motivo de regularización es obligatorio y debe tener al menos 5 caracteres.';
+    }
+    if (/INVALID_EVIDENCE/i.test(clean)) {
+        return 'La referencia documental o evidencia es obligatoria (mínimo 3 caracteres).';
+    }
+    if (/INVALID_PAYMENT_AMOUNT/i.test(clean)) {
+        return 'Cada aporte registrado debe tener un importe mayor a cero.';
+    }
+    if (/UNAUTHORIZED|42501/i.test(clean)) {
+        return 'No contás con permisos de administrador activos para regularizar entregas.';
+    }
+
+    return clean.replace(/^[A-Z0-9_]{4,}:\s*/, '');
+}
+
 export async function GET(
     request: NextRequest,
     context: { params: Promise<{ id: string }> }
@@ -167,19 +226,26 @@ export async function POST(
         });
 
         if (error) {
-            const msg = error.message || 'Error al regularizar entrega física';
-            const status = /UNAUTHORIZED|42501/i.test(msg)
+            const rawMsg = error.message || 'Error al regularizar entrega física';
+            console.error('[INC-EST-03] regularize-physical-delivery RPC error:', {
+                orderId: id,
+                code: error.code,
+                message: rawMsg,
+                details: error.details,
+            });
+            const status = /UNAUTHORIZED|42501/i.test(rawMsg)
                 ? 403
-                : /ALREADY_REGULARIZED|ALREADY_FINALIZED|CANCELLED/i.test(msg)
+                : /ALREADY_REGULARIZED|ALREADY_FINALIZED|CANCELLED|TERMINAL_IMMUTABLE/i.test(rawMsg)
                 ? 409
-                : /INVALID_|CONFIRMATION_REQUIRED/i.test(msg)
+                : /INVALID_|CONFIRMATION_REQUIRED|DUPLICATE_REVIEW_REQUIRED/i.test(rawMsg)
                 ? 400
                 : 400;
-            return NextResponse.json({ error: msg }, { status });
+            return NextResponse.json({ error: formatRegularizeErrorMessage(rawMsg) }, { status });
         }
 
         return NextResponse.json({ success: true, result: data });
     } catch (e: any) {
-        return NextResponse.json({ error: e?.message || 'Error interno al regularizar entrega' }, { status: 500 });
+        console.error('[INC-EST-03] regularize-physical-delivery unexpected error:', e);
+        return NextResponse.json({ error: formatRegularizeErrorMessage(e?.message || 'Error interno al regularizar entrega') }, { status: 500 });
     }
 }

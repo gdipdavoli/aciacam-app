@@ -339,7 +339,11 @@ export default function PaymentRegistrationModal({
             const headers: Record<string, string> = { 'Content-Type': 'application/json' };
             if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
 
-            const resolvedTarget = targetStatus || (orderSummary?.tipoPedido === 'retiro_sede' ? 'retirado' : 'entregado');
+            const resolvedTarget = orderSummary?.tipoPedido === 'retiro_sede'
+                ? 'retirado'
+                : orderSummary?.tipoPedido === 'delivery'
+                ? 'entregado'
+                : (targetStatus || 'entregado');
             const cmdId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
                 ? crypto.randomUUID()
                 : `${Date.now()}-0000-4000-8000-000000000000`;

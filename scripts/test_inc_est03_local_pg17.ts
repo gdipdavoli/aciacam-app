@@ -36,7 +36,8 @@ async function main() {
       CREATE TABLE public.pedidos (
         id uuid PRIMARY KEY, socio_id uuid REFERENCES public.socios(id), estado text NOT NULL, archivado boolean DEFAULT false,
         items jsonb NOT NULL, total numeric DEFAULT 0, fecha_entrega_efectiva timestamptz, created_at timestamptz DEFAULT now(),
-        created_by_user_id uuid, origen text DEFAULT 'socio', tipo_pedido text DEFAULT 'retiro_sede', direccion_entrega text, localidad text, motivo_admin text
+        created_by_user_id uuid, origen text DEFAULT 'socio', tipo_pedido text DEFAULT 'retiro_sede', direccion_entrega text, localidad text, motivo_admin text,
+        fecha_retiro_preferida date, franja_horaria text, slot_id uuid, entrega_estimada text, ubicacion_gps jsonb, idempotency_key text, idempotency_payload_hash text
       );
       CREATE TABLE public.pagos (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), pedido_id uuid, socio_id uuid, monto numeric, medio_de_pago text, concepto text, referencia text, created_by uuid);
       CREATE TABLE public.audit_logs (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, actor_socio_id uuid, action text, entity_type text, entity_id text, details jsonb, created_at timestamptz DEFAULT now());
@@ -59,11 +60,14 @@ async function main() {
     const m3 = fs.readFileSync(path.join(process.cwd(), 'supabase/migrations/20261217200000_inc_est02_admin_rectification.sql'), 'utf8');
     const m4 = fs.readFileSync(path.join(process.cwd(), 'supabase/migrations/20261217220000_mej06_individual_limits.sql'), 'utf8');
     const m5 = fs.readFileSync(path.join(process.cwd(), 'supabase/migrations/20261217233000_inc_est03_physical_delivery_regularization.sql'), 'utf8');
+    const m6 = fs.readFileSync(path.join(process.cwd(), 'supabase/migrations/20261218110000_inc_est03_1_state_machine_regularization.sql'), 'utf8');
     await pg.query(m1);
     await pg.query(m2);
     await pg.query(m3);
     await pg.query(m4);
     await pg.query(m5);
+    await pg.query(m6);
+    await pg.query(`DROP TRIGGER IF EXISTS tr_a_order_state_machine ON public.pedidos; CREATE TRIGGER tr_a_order_state_machine BEFORE UPDATE ON public.pedidos FOR EACH ROW EXECUTE FUNCTION app_private.enforce_order_state_machine();`);
     await pg.query(`DROP TRIGGER IF EXISTS tr_check_and_adjust_stock_on_update ON public.pedidos; CREATE TRIGGER tr_check_and_adjust_stock_on_update BEFORE UPDATE ON public.pedidos FOR EACH ROW EXECUTE FUNCTION app_private.tr_check_and_adjust_stock_on_update();`);
 
     const uAdmin = '00000000-0000-4000-8000-000000000001';
@@ -81,20 +85,33 @@ async function main() {
     const o1 = '00000000-0000-4000-8000-000000000301';
     const o2 = '00000000-0000-4000-8000-000000000302';
     const o3 = '00000000-0000-4000-8000-000000000303';
-    await pg.query(`INSERT INTO public.pedidos (id, socio_id, estado, items, total) VALUES ($1, $4, 'pendiente', $5::jsonb, 400000), ($2, $4, 'pendiente', $6::jsonb, 50000), ($3, $4, 'pendiente', $6::jsonb, 50000)`, [
+    await pg.query(`INSERT INTO public.pedidos (id, socio_id, estado, items, total, created_at) VALUES ($1, $4, 'pendiente', $5::jsonb, 400000, now() - interval '2 days'), ($2, $4, 'pendiente', $6::jsonb, 50000, now() - interval '2 days'), ($3, $4, 'pendiente', $6::jsonb, 50000, now() - interval '2 days')`, [
       o1, o2, o3, sTarget,
       JSON.stringify([{ productoId: pFlor10, cantidad: 4, peso_gramos: 10 }]),
       JSON.stringify([{ productoId: pFlor5, cantidad: 1, peso_gramos: 5 }]),
     ]);
     await pg.query(`INSERT INTO public.pagos (id, pedido_id, socio_id, monto, medio_de_pago, concepto) VALUES ('00000000-0000-4000-8000-00000000b001', $1, $2, 20000, 'efectivo', 'Aporte parcial previo')`, [o2, sTarget]);
 
+    // 0. Normal state machine rejects direct pendiente -> retirado without regularization nonce (and uses clean UTF-8)
+    let errDirectSm = '';
+    try { await pg.query(`UPDATE public.pedidos SET estado = 'retirado' WHERE id = $1`, [o1]); } catch (e: any) { errDirectSm = e.message; }
+    assert.ok(errDirectSm.includes('INVALID_STATE_TRANSITION'));
+    assert.ok(errDirectSm.includes('Transición no permitida'), `Expected clean UTF-8 message, got: ${errDirectSm}`);
+    assert.ok(!errDirectSm.includes('Ã'), `Unexpected mojibake in message: ${errDirectSm}`);
+    console.log('✓ Test 0: Máquina de estados ordinaria intacta (rechaza pendiente -> retirado con UTF-8 limpio) OK');
+
+    // 1. Normal delivery within limit (40g) via valid state machine transitions
+    await pg.query(`UPDATE public.pedidos SET estado = 'confirmado' WHERE id = $1`, [o1]);
     await pg.query(`UPDATE public.pedidos SET estado = 'retirado' WHERE id = $1`, [o1]);
     console.log('✓ Test 1: Entrega normal dentro del límite (40g) OK');
 
-    // 2. Reject new normal delivery exceeding limit (40 + 5 = 45 > 40)
+    // 2. Reject new normal delivery exceeding limit (40 + 5 = 45 > 40) on a separate confirmed order, keeping o2 in 'pendiente'
+    const oLimitTest = '00000000-0000-4000-8000-000000000399';
+    await pg.query(`INSERT INTO public.pedidos (id, socio_id, estado, items, total) VALUES ($1, $2, 'confirmado', $3::jsonb, 50000)`, [oLimitTest, sTarget, JSON.stringify([{ productoId: pFlor5, cantidad: 1, peso_gramos: 5 }])]);
     let errLim = '';
-    try { await pg.query(`UPDATE public.pedidos SET estado = 'retirado' WHERE id = $1`, [o2]); } catch (e: any) { errLim = e.message; }
+    try { await pg.query(`UPDATE public.pedidos SET estado = 'retirado' WHERE id = $1`, [oLimitTest]); } catch (e: any) { errLim = e.message; }
     assert.ok(errLim.includes('MONTHLY_LIMIT_EXCEEDED'));
+    await pg.query(`DELETE FROM public.pedidos WHERE id = $1`, [oLimitTest]);
     console.log('✓ Test 2: Rechazo de nueva entrega por encima del límite OK');
 
     // 6. Security: anon / authenticated revoked on admin_regularize_physical_delivery
@@ -113,7 +130,6 @@ async function main() {
 
     // 4, 5. Reject missing evidence, missing confirmation, future date, and date BEFORE order created_at
     await pg.query(`SELECT set_config('request.jwt.claims', jsonb_build_object('role', 'service_role')::text, false)`);
-    await pg.query(`UPDATE public.pedidos SET created_at = now() - interval '2 days' WHERE id IN ($1, $2, $3)`, [o1, o2, o3]);
     const validPastIso = new Date(Date.now() - 3600_000).toISOString();
     const beforeCreatedIso = new Date(Date.now() - 5 * 86400_000).toISOString();
     const futureIso = new Date(Date.now() + 3600_000).toISOString();
@@ -231,6 +247,60 @@ async function main() {
     assert.equal(tsStats.quality.regularizedFlowerGrams, 15); // o2 rectified 10g + o3 5g
     assert.equal(tsStats.totalSelected, 55); // 40g + 10g + 5g
     console.log('✓ Tests 15, 16: Compatibilidad INC-EST-02 y estadísticas históricas OK');
+
+    // 17. INC-EST-03.1: Regularization across all compatible non-terminal states (pendiente delivery -> entregado, en_preparacion, listo_para_retiro, en_camino), mismatch tipo_pedido, cancelled, and individual limit (20g)
+    const sInd = '00000000-0000-4000-8000-000000000105';
+    await pg.query(`INSERT INTO public.socios (id, auth_user_id, nombre, rol, status, bloqueado, reprocann_estado, limite_mensual_modo, limite_mensual_gramos) VALUES ($1, gen_random_uuid(), 'Socio 20g', 'socio', 'active', false, 'vigente', 'individual', 20)`, [sInd]);
+    const oDelivPend = '00000000-0000-4000-8000-000000000310';
+    const oPrep = '00000000-0000-4000-8000-000000000311';
+    const oListo = '00000000-0000-4000-8000-000000000312';
+    const oCamino = '00000000-0000-4000-8000-000000000313';
+    const oCanc = '00000000-0000-4000-8000-000000000314';
+    const items5g = JSON.stringify([{ productoId: pFlor5, cantidad: 1, peso_gramos: 5 }]);
+    const items10g = JSON.stringify([{ productoId: pFlor10, cantidad: 2, peso_gramos: 10 }]);
+    await pg.query(`
+      INSERT INTO public.pedidos (id, socio_id, estado, tipo_pedido, items, total, created_at) VALUES
+        ($1, $6, 'pendiente', 'delivery', $7::jsonb, 200000, now() - interval '3 days'),
+        ($2, $6, 'en_preparacion', 'retiro_sede', $8::jsonb, 50000, now() - interval '3 days'),
+        ($3, $6, 'listo_para_retiro', 'retiro_sede', $8::jsonb, 50000, now() - interval '3 days'),
+        ($4, $6, 'en_camino', 'delivery', $8::jsonb, 50000, now() - interval '3 days'),
+        ($5, $6, 'cancelado', 'delivery', $8::jsonb, 50000, now() - interval '3 days')
+    `, [oDelivPend, oPrep, oListo, oCamino, oCanc, sInd, items10g, items5g]);
+
+    let errMismatch = '';
+    try {
+      await pg.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Mismatch tipo', 'Acta #200', true, $3::uuid, 'pg17-runner', gen_random_uuid(), '[]'::jsonb, true)`, [oDelivPend, validPastIso, sAdmin]);
+    } catch (e: any) { errMismatch = e.message; }
+    assert.ok(errMismatch.includes('INVALID_ORDER_TYPE_FOR_STATUS'));
+
+    let errCanc = '';
+    try {
+      await pg.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'entregado', $2::timestamptz, 'Cancelado', 'Acta #201', true, $3::uuid, 'pg17-runner', gen_random_uuid(), '[]'::jsonb, true)`, [oCanc, validPastIso, sAdmin]);
+    } catch (e: any) { errCanc = e.message; }
+    assert.ok(errCanc.includes('ORDER_CANCELLED_FORBIDDEN'));
+
+    const rDelivPend = await pg.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'entregado', $2::timestamptz, 'Delivery pendiente', 'Acta #202', true, $3::uuid, 'pg17-runner', gen_random_uuid(), '[]'::jsonb, true) AS res`, [oDelivPend, validPastIso, sAdmin]);
+    assert.equal(rDelivPend.rows[0].res.regularized, true);
+    assert.equal((await pg.query(`SELECT estado FROM public.pedidos WHERE id = $1`, [oDelivPend])).rows[0].estado, 'entregado');
+    assert.equal(Number(rDelivPend.rows[0].res.effective_limit), 20);
+
+    const rPrep = await pg.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'En preparacion', 'Acta #203', true, $3::uuid, 'pg17-runner', gen_random_uuid(), '[]'::jsonb, true) AS res`, [oPrep, validPastIso, sAdmin]);
+    assert.equal(rPrep.rows[0].res.regularized, true);
+    assert.equal((await pg.query(`SELECT estado FROM public.pedidos WHERE id = $1`, [oPrep])).rows[0].estado, 'retirado');
+    assert.equal(Number(rPrep.rows[0].res.excess_grams), 5);
+
+    const rListo = await pg.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Listo retiro', 'Acta #204', true, $3::uuid, 'pg17-runner', gen_random_uuid(), '[]'::jsonb, true) AS res`, [oListo, validPastIso, sAdmin]);
+    assert.equal(rListo.rows[0].res.regularized, true);
+    assert.equal((await pg.query(`SELECT estado FROM public.pedidos WHERE id = $1`, [oListo])).rows[0].estado, 'retirado');
+
+    const rCamino = await pg.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'entregado', $2::timestamptz, 'En camino', 'Acta #205', true, $3::uuid, 'pg17-runner', gen_random_uuid(), '[]'::jsonb, true) AS res`, [oCamino, validPastIso, sAdmin]);
+    assert.equal(rCamino.rows[0].res.regularized, true);
+    assert.equal((await pg.query(`SELECT estado FROM public.pedidos WHERE id = $1`, [oCamino])).rows[0].estado, 'entregado');
+
+    const indAfter = await pg.query(`SELECT limite_mensual_modo, limite_mensual_gramos FROM public.socios WHERE id = $1`, [sInd]);
+    assert.equal(indAfter.rows[0].limite_mensual_modo, 'individual');
+    assert.equal(Number(indAfter.rows[0].limite_mensual_gramos), 20);
+    console.log('✓ Test 17: INC-EST-03.1 regularización desde pendiente/en_preparacion/listo_para_retiro/en_camino, rechazo tipo/cancelado y límite individual 20g OK');
 
     const nonces = await pg.query(`SELECT count(*)::int AS c FROM app_private.regularization_nonces`);
     assert.equal(nonces.rows[0].c, 0);
