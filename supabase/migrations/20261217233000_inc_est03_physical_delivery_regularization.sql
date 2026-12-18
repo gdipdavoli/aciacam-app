@@ -6,11 +6,7 @@ CREATE SCHEMA IF NOT EXISTS app_private;
 
 ALTER TABLE public.pedidos
     ADD COLUMN IF NOT EXISTS regularizado_fisicamente boolean NOT NULL DEFAULT false,
-    ADD COLUMN IF NOT EXISTS regularizado_at timestamptz NULL,
-    ADD COLUMN IF NOT EXISTS regularizado_por uuid NULL,
-    ADD COLUMN IF NOT EXISTS regularizacion_motivo text NULL,
-    ADD COLUMN IF NOT EXISTS regularizacion_evidencia text NULL,
-    ADD COLUMN IF NOT EXISTS regularizado_con_incidencia_regulatoria boolean NOT NULL DEFAULT false;
+    ADD COLUMN IF NOT EXISTS regularizado_at timestamptz NULL;
 
 CREATE TABLE IF NOT EXISTS app_private.regularization_nonces (
     txid bigint NOT NULL,
@@ -19,10 +15,27 @@ CREATE TABLE IF NOT EXISTS app_private.regularization_nonces (
     PRIMARY KEY (txid, order_id)
 );
 
+-- Almacenamiento privado de detalles sensibles de regularización (nunca expuesto a socios vía PostgREST)
+CREATE TABLE IF NOT EXISTS app_private.order_physical_regularizations (
+    order_id uuid PRIMARY KEY REFERENCES public.pedidos(id) ON DELETE CASCADE,
+    socio_id uuid NOT NULL,
+    authorizing_admin_socio_id uuid NOT NULL,
+    authorizing_admin_name text NULL,
+    physical_delivered_at timestamptz NOT NULL,
+    registered_at timestamptz NOT NULL DEFAULT now(),
+    reason text NOT NULL,
+    evidence_ref text NOT NULL,
+    regulatory_status text NOT NULL,
+    compliance_issues text[] NOT NULL DEFAULT ARRAY[]::text[],
+    con_incidencia_regulatoria boolean NOT NULL DEFAULT false,
+    duplicate_warnings jsonb NOT NULL DEFAULT '[]'::jsonb
+);
+
 REVOKE ALL ON SCHEMA app_private FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON TABLE app_private.regularization_nonces FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON TABLE app_private.order_physical_regularizations FROM PUBLIC, anon, authenticated;
 
-DROP FUNCTION IF EXISTS public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid);
+DROP FUNCTION IF EXISTS public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid, jsonb);
 
 CREATE OR REPLACE FUNCTION public.admin_regularize_physical_delivery(
     p_order_id uuid,
@@ -34,7 +47,8 @@ CREATE OR REPLACE FUNCTION public.admin_regularize_physical_delivery(
     p_authorizing_admin_id uuid DEFAULT NULL,
     p_technical_executor text DEFAULT NULL,
     p_command_id uuid DEFAULT NULL,
-    p_payments jsonb DEFAULT '[]'::jsonb
+    p_payments jsonb DEFAULT '[]'::jsonb,
+    p_duplicate_reviewed boolean DEFAULT false
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -225,6 +239,10 @@ BEGIN
       AND abs(extract(epoch FROM (p.fecha_entrega_efectiva - p_physical_delivered_at))) <= 86400
       AND p.items = v_order.items;
 
+    IF jsonb_array_length(v_dup_warnings) > 0 AND p_duplicate_reviewed IS NOT TRUE THEN
+        RAISE EXCEPTION 'DUPLICATE_REVIEW_REQUIRED: Se detectaron entregas coincidentes en +-24h; requiere revisión expresa antes de confirmar.' USING ERRCODE = '22023';
+    END IF;
+
     -- OBS-02: Verificación regulatoria histórica a v_ref_date (sin confundir estado actual con histórico)
     SELECT EXISTS (
         SELECT 1 FROM information_schema.tables
@@ -349,18 +367,34 @@ BEGIN
         SET estado = p_target_status,
             fecha_entrega_efectiva = p_physical_delivered_at,
             regularizado_fisicamente = true,
-            regularizado_at = v_registered_at,
-            regularizado_por = v_auth_admin_socio_id,
-            regularizacion_motivo = btrim(p_reason),
-            regularizacion_evidencia = btrim(p_evidence_ref),
-            regularizado_con_incidencia_regulatoria = (v_regulatory_status <> 'historical_verified_valid')
+            regularizado_at = v_registered_at
         WHERE id = p_order_id;
     EXCEPTION WHEN OTHERS THEN
         DELETE FROM app_private.regularization_nonces WHERE txid = txid_current() AND order_id = p_order_id;
+
+    INSERT INTO app_private.order_physical_regularizations (
+        order_id, socio_id, authorizing_admin_socio_id, authorizing_admin_name,
+        physical_delivered_at, registered_at, reason, evidence_ref,
+        regulatory_status, compliance_issues, con_incidencia_regulatoria, duplicate_warnings
+    ) VALUES (
+        p_order_id, v_order.socio_id, v_auth_admin_socio_id, v_auth_admin_name,
+        p_physical_delivered_at, v_registered_at, btrim(p_reason), btrim(p_evidence_ref),
+        v_regulatory_status, v_compliance_issues, (v_regulatory_status <> 'historical_verified_valid'), v_dup_warnings
+    ) ON CONFLICT (order_id) DO NOTHING;
         RAISE;
     END;
 
     DELETE FROM app_private.regularization_nonces WHERE txid = txid_current() AND order_id = p_order_id;
+
+    INSERT INTO app_private.order_physical_regularizations (
+        order_id, socio_id, authorizing_admin_socio_id, authorizing_admin_name,
+        physical_delivered_at, registered_at, reason, evidence_ref,
+        regulatory_status, compliance_issues, con_incidencia_regulatoria, duplicate_warnings
+    ) VALUES (
+        p_order_id, v_order.socio_id, v_auth_admin_socio_id, v_auth_admin_name,
+        p_physical_delivered_at, v_registered_at, btrim(p_reason), btrim(p_evidence_ref),
+        v_regulatory_status, v_compliance_issues, (v_regulatory_status <> 'historical_verified_valid'), v_dup_warnings
+    ) ON CONFLICT (order_id) DO NOTHING;
 
     -- OBS-01: Inserción atómica de nuevos aportes recibidos dentro de la misma transacción
     IF p_payments IS NOT NULL AND jsonb_array_length(p_payments) > 0 THEN
@@ -508,8 +542,33 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid, jsonb) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid, jsonb) TO service_role;
+REVOKE ALL ON FUNCTION public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid, jsonb, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid, jsonb, boolean) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.admin_get_order_physical_regularization(p_order_id uuid)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, app_private, pg_temp
+AS $$
+DECLARE
+    v_jwt_role text := coalesce(auth.jwt()->>'role', '');
+    v_actor_uid uuid := auth.uid();
+    v_row app_private.order_physical_regularizations;
+BEGIN
+    IF NOT (v_jwt_role = 'service_role' OR (v_actor_uid IS NULL AND v_jwt_role = '' AND session_user IN ('postgres', 'supabase_admin'))) THEN
+        RAISE EXCEPTION 'UNAUTHORIZED_REGULARIZATION_READ' USING ERRCODE = '42501';
+    END IF;
+    SELECT * INTO v_row FROM app_private.order_physical_regularizations WHERE order_id = p_order_id;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+    RETURN to_jsonb(v_row);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.admin_get_order_physical_regularization(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.admin_get_order_physical_regularization(uuid) TO service_role;
 
 CREATE OR REPLACE FUNCTION public.fn_mej03_enforce_monthly_limit()
 RETURNS trigger

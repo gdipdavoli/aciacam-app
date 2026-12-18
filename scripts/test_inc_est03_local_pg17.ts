@@ -100,11 +100,15 @@ async function main() {
     // 6. Security: anon / authenticated revoked on admin_regularize_physical_delivery
     const privs = await pg.query(`
       SELECT
-        has_function_privilege('anon', 'public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid, jsonb)', 'EXECUTE') AS anon_e,
-        has_function_privilege('authenticated', 'public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid, jsonb)', 'EXECUTE') AS auth_e
+        has_function_privilege('anon', 'public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid, jsonb, boolean)', 'EXECUTE') AS anon_e,
+        has_function_privilege('authenticated', 'public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid, jsonb, boolean)', 'EXECUTE') AS auth_e,
+        has_function_privilege('anon', 'public.admin_get_order_physical_regularization(uuid)', 'EXECUTE') AS anon_read,
+        has_function_privilege('authenticated', 'public.admin_get_order_physical_regularization(uuid)', 'EXECUTE') AS auth_read
     `);
     assert.equal(privs.rows[0].anon_e, false);
     assert.equal(privs.rows[0].auth_e, false);
+    assert.equal(privs.rows[0].anon_read, false);
+    assert.equal(privs.rows[0].auth_read, false);
     console.log('✓ Test 6: Permisos revocados para anon/authenticated OK');
 
     // 4, 5. Reject missing evidence, missing confirmation, future date, and date BEFORE order created_at
@@ -168,14 +172,19 @@ async function main() {
     assert.ok(eDup.includes('ORDER_ALREADY_REGULARIZED_OR_FINALIZED'));
     console.log('✓ Tests 3, 5, 14: Regularización atómica con aporte parcial previo, idempotencia sin duplicación y límite intacto OK');
 
+    // Verify o3 (identical items to o2) blocks without p_duplicate_reviewed=true, then succeeds with p_duplicate_reviewed=true under concurrency
+    let errDupRev = '';
+    try { await pg.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Sin revisar dup', 'Cuaderno p.13', true, $3::uuid, 'pg17-runner', gen_random_uuid(), '[]'::jsonb, false)`, [o3, validPastIso, sAdmin]); } catch (e: any) { errDupRev = e.message; }
+    assert.ok(errDupRev.includes('DUPLICATE_REVIEW_REQUIRED'));
+
     const c1 = mkClient(); const c2 = mkClient();
     await Promise.all([c1.connect(), c2.connect()]);
     try {
       await c1.query(`SELECT set_config('request.jwt.claims', jsonb_build_object('role', 'service_role')::text, false)`);
       await c2.query(`SELECT set_config('request.jwt.claims', jsonb_build_object('role', 'service_role')::text, false)`);
       const resC = await Promise.allSettled([
-        c1.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Conc 1', 'Cuaderno p.13', true, $3::uuid, 'pg17-c1', gen_random_uuid()) AS res`, [o3, validPastIso, sAdmin]),
-        c2.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Conc 2', 'Cuaderno p.13', true, $3::uuid, 'pg17-c2', gen_random_uuid()) AS res`, [o3, validPastIso, sAdmin]),
+        c1.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Conc 1', 'Cuaderno p.13', true, $3::uuid, 'pg17-c1', gen_random_uuid(), '[]'::jsonb, true) AS res`, [o3, validPastIso, sAdmin]),
+        c2.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Conc 2', 'Cuaderno p.13', true, $3::uuid, 'pg17-c2', gen_random_uuid(), '[]'::jsonb, true) AS res`, [o3, validPastIso, sAdmin]),
       ]);
       assert.equal(resC.filter(r => r.status === 'fulfilled').length, 1);
       assert.equal(resC.filter(r => r.status === 'rejected').length, 1);

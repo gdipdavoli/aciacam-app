@@ -31,6 +31,20 @@ export default function OrderDetailsPage() {
 
     // Confirmation State
     const [pendingStatus, setPendingStatus] = useState<string | null>(searchParams?.get('pendingStatus') || null);
+    const [regDetails, setRegDetails] = useState<any>(null);
+
+    useEffect(() => {
+        if (!order?.id || !(order as any).regularizado_fisicamente || String(user?.rol || '').toLowerCase() !== 'admin') {
+            setRegDetails(null);
+            return;
+        }
+        const headers: Record<string, string> = {};
+        if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
+        fetch(`/api/admin/pedidos/${order.id}/regularize-physical-delivery`, { headers, credentials: 'include' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((d) => { if (d?.regularization) setRegDetails(d.regularization); })
+            .catch(() => {});
+    }, [order?.id, (order as any)?.regularizado_fisicamente, user?.rol, session?.access_token]);
     const [showStatusConfirm, setShowStatusConfirm] = useState(searchParams?.get('statusConfirm') === 'true');
     const [showSaveConfirm, setShowSaveConfirm] = useState(searchParams?.get('saveConfirm') === 'true');
     const [showPaymentModal, setShowPaymentModal] = useState(false);
@@ -392,25 +406,29 @@ export default function OrderDetailsPage() {
                                 Regularización documental de entrega física
                             </h3>
                             <span style={{ fontSize: '0.75rem', fontWeight: 700, padding: '0.2rem 0.6rem', borderRadius: '9999px', backgroundColor: 'rgba(245, 158, 11, 0.18)', color: '#92400e' }}>
-                                {(order as any).regularizado_con_incidencia_regulatoria ? 'Con incidencia regulatoria (revisión pendiente)' : 'Pendiente de conciliación física'}
+                                {regDetails?.con_incidencia_regulatoria ? 'Con incidencia regulatoria (revisión pendiente)' : 'Pendiente de conciliación física'}
                             </span>
                         </div>
                         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.75rem', fontSize: '0.82rem' }}>
                             <div>
                                 <div style={{ color: 'hsl(var(--muted-foreground))', fontSize: '0.72rem' }}>Fecha real de entrega</div>
-                                <div style={{ fontWeight: 600 }}>{(order as any).fecha_entrega_efectiva ? new Date((order as any).fecha_entrega_efectiva).toLocaleString('es-AR') : '—'}</div>
+                                <div style={{ fontWeight: 600 }}>{(regDetails?.physical_delivered_at || (order as any).fecha_entrega_efectiva) ? new Date(regDetails?.physical_delivered_at || (order as any).fecha_entrega_efectiva).toLocaleString('es-AR') : '—'}</div>
                             </div>
                             <div>
                                 <div style={{ color: 'hsl(var(--muted-foreground))', fontSize: '0.72rem' }}>Fecha de registración</div>
-                                <div style={{ fontWeight: 600 }}>{(order as any).regularizado_at ? new Date((order as any).regularizado_at).toLocaleString('es-AR') : '—'}</div>
+                                <div style={{ fontWeight: 600 }}>{(regDetails?.registered_at || (order as any).regularizado_at) ? new Date(regDetails?.registered_at || (order as any).regularizado_at).toLocaleString('es-AR') : '—'}</div>
+                            </div>
+                            <div>
+                                <div style={{ color: 'hsl(var(--muted-foreground))', fontSize: '0.72rem' }}>Responsable</div>
+                                <div style={{ fontWeight: 600 }}>{regDetails?.authorizing_admin_name || 'Administrador'}</div>
                             </div>
                             <div>
                                 <div style={{ color: 'hsl(var(--muted-foreground))', fontSize: '0.72rem' }}>Referencia documental</div>
-                                <div style={{ fontWeight: 600 }}>{(order as any).regularizacion_evidencia || '—'}</div>
+                                <div style={{ fontWeight: 600 }}>{regDetails?.evidence_ref || '—'}</div>
                             </div>
                             <div>
                                 <div style={{ color: 'hsl(var(--muted-foreground))', fontSize: '0.72rem' }}>Motivo</div>
-                                <div style={{ fontWeight: 600 }}>{(order as any).regularizacion_motivo || '—'}</div>
+                                <div style={{ fontWeight: 600 }}>{regDetails?.reason || '—'}</div>
                             </div>
                         </div>
                     </section>

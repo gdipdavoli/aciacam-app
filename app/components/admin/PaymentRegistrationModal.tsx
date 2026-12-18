@@ -100,6 +100,34 @@ export default function PaymentRegistrationModal({
     const [regPaymentsPayload, setRegPaymentsPayload] = useState<Array<{ amount: number; method: string; reference?: string; concepto: string }>>([]);
     const [regIsBonificado, setRegIsBonificado] = useState(false);
     const [regError, setRegError] = useState<string | null>(null);
+    const [regDupWarnings, setRegDupWarnings] = useState<Array<{ order_id: string; estado: string; fecha_entrega_efectiva: string; total?: number }>>([]);
+    const [regDupReviewed, setRegDupReviewed] = useState(false);
+
+    useEffect(() => {
+        if (!showRegularizeForm || !orderId || !regDate) {
+            setRegDupWarnings([]);
+            setRegDupReviewed(false);
+            return;
+        }
+        const dt = new Date(regDate);
+        if (Number.isNaN(dt.getTime())) return;
+        let cancelled = false;
+        const headers: Record<string, string> = {};
+        if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
+        fetch(`/api/admin/pedidos/${orderId}/regularize-physical-delivery?mode=check_duplicates&physical_delivered_at=${encodeURIComponent(dt.toISOString())}`, {
+            headers,
+            credentials: 'include',
+        })
+            .then((r) => (r.ok ? r.json() : { duplicate_warnings: [] }))
+            .then((d) => {
+                if (!cancelled) {
+                    setRegDupWarnings(Array.isArray(d?.duplicate_warnings) ? d.duplicate_warnings : []);
+                    setRegDupReviewed(false);
+                }
+            })
+            .catch(() => {});
+        return () => { cancelled = true; };
+    }, [showRegularizeForm, orderId, regDate, session?.access_token]);
     
     // Limits
     const [exceedsFlowers, setExceedsFlowers] = useState(false);
@@ -301,6 +329,10 @@ export default function PaymentRegistrationModal({
             setRegError('La referencia documental o evidencia es obligatoria.');
             return;
         }
+        if (regDupWarnings.length > 0 && !regDupReviewed) {
+            setRegError('Se detectaron entregas coincidentes; debe confirmar expresamente que revisó y no es duplicado.');
+            return;
+        }
 
         setSubmitting(true);
         try {
@@ -325,6 +357,7 @@ export default function PaymentRegistrationModal({
                     command_id: cmdId,
                     payments: regPaymentsPayload,
                     is_bonificado: regIsBonificado,
+                    duplicate_reviewed: regDupReviewed,
                 }),
             });
             const data = await res.json().catch(() => ({}));
@@ -466,6 +499,27 @@ export default function PaymentRegistrationModal({
                                                     className="w-full px-3 py-1.5 text-xs rounded-lg border border-border bg-background"
                                                 />
                                             </div>
+                                            {regDupWarnings.length > 0 && (
+                                                <div className="bg-red-50 dark:bg-red-950/30 border border-red-300 dark:border-red-800 p-3 rounded-lg space-y-2 text-xs text-red-900 dark:text-red-200">
+                                                    <div className="font-bold">Posible entrega duplicada detectada (±24 h):</div>
+                                                    <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+                                                        {regDupWarnings.map((w) => (
+                                                            <li key={w.order_id}>
+                                                                Pedido {w.order_id.slice(0, 8)}… ({w.estado}) — {new Date(w.fecha_entrega_efectiva).toLocaleString('es-AR')}
+                                                            </li>
+                                                        ))}
+                                                    </ul>
+                                                    <label className="flex items-start gap-2 cursor-pointer font-semibold">
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={regDupReviewed}
+                                                            onChange={(e) => setRegDupReviewed(e.target.checked)}
+                                                            className="mt-0.5"
+                                                        />
+                                                        <span>Revisé las entregas coincidentes y confirmo que corresponden a entregas distintas.</span>
+                                                    </label>
+                                                </div>
+                                            )}
                                             {regError && (
                                                 <div className="text-xs text-red-600 dark:text-red-400 font-medium">{regError}</div>
                                             )}

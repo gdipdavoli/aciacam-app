@@ -10,6 +10,79 @@ const supabaseAdmin = createClient(
     { auth: { autoRefreshToken: false, persistSession: false } }
 );
 
+export async function GET(
+    request: NextRequest,
+    context: { params: Promise<{ id: string }> }
+) {
+    try {
+        const access = await requireStaff(request, supabaseAdmin);
+        if (access.response || !access.user) {
+            return access.response || NextResponse.json({ error: 'Requiere rol administrador activo' }, { status: 403 });
+        }
+        const { data: adminSocio } = await supabaseAdmin
+            .from('socios')
+            .select('id, rol, status')
+            .eq('auth_user_id', access.user.id)
+            .maybeSingle();
+        if (!adminSocio || String(adminSocio.rol || '').trim().toLowerCase() !== 'admin' || String(adminSocio.status || '').trim().toLowerCase() !== 'active') {
+            return NextResponse.json({ error: 'Requiere rol administrador activo' }, { status: 403 });
+        }
+
+        const { id } = await context.params;
+        if (!id || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+            return NextResponse.json({ error: 'ID de pedido inválido' }, { status: 400 });
+        }
+
+        const { searchParams } = new URL(request.url);
+        if (searchParams.get('mode') === 'check_duplicates') {
+            const dtStr = String(searchParams.get('physical_delivered_at') || '').trim();
+            const dt = new Date(dtStr);
+            if (!dtStr || Number.isNaN(dt.getTime())) {
+                return NextResponse.json({ duplicate_warnings: [] });
+            }
+            const { data: ord } = await supabaseAdmin
+                .from('pedidos')
+                .select('id, socio_id, items')
+                .eq('id', id)
+                .maybeSingle();
+            if (!ord) return NextResponse.json({ duplicate_warnings: [] });
+
+            const minTs = new Date(dt.getTime() - 86400_000).toISOString();
+            const maxTs = new Date(dt.getTime() + 86400_000).toISOString();
+            const { data: others } = await supabaseAdmin
+                .from('pedidos')
+                .select('id, estado, fecha_entrega_efectiva, total, items')
+                .eq('socio_id', ord.socio_id)
+                .neq('id', ord.id)
+                .in('estado', ['entregado', 'retirado'])
+                .gte('fecha_entrega_efectiva', minTs)
+                .lte('fecha_entrega_efectiva', maxTs);
+
+            const ordItemsJson = JSON.stringify(ord.items || []);
+            const duplicate_warnings = (others || [])
+                .filter((o: any) => JSON.stringify(o.items || []) === ordItemsJson)
+                .map((o: any) => ({
+                    order_id: o.id,
+                    estado: o.estado,
+                    fecha_entrega_efectiva: o.fecha_entrega_efectiva,
+                    total: o.total,
+                }));
+
+            return NextResponse.json({ duplicate_warnings });
+        }
+
+        const { data: regData, error: regErr } = await supabaseAdmin.rpc('admin_get_order_physical_regularization', {
+            p_order_id: id,
+        });
+        if (regErr) {
+            return NextResponse.json({ error: regErr.message }, { status: 500 });
+        }
+        return NextResponse.json({ regularization: regData || null });
+    } catch (e: any) {
+        return NextResponse.json({ error: e?.message || 'Error consultando regularización' }, { status: 500 });
+    }
+}
+
 export async function POST(
     request: NextRequest,
     context: { params: Promise<{ id: string }> }
@@ -90,6 +163,7 @@ export async function POST(
             p_technical_executor: 'api/admin/pedidos/regularize-physical-delivery',
             p_command_id: commandId,
             p_payments: formattedPayments,
+            p_duplicate_reviewed: body.duplicate_reviewed === true,
         });
 
         if (error) {
