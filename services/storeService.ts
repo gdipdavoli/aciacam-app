@@ -211,7 +211,13 @@ const mapPedidoFromDB = (row: any): Pedido => ({
     created_by_user_id: row.created_by_user_id,
     idempotency_key: row.idempotency_key,
     updated_at: row.updated_at,
-    fecha_entrega_efectiva: row.fecha_entrega_efectiva ?? null
+    fecha_entrega_efectiva: row.fecha_entrega_efectiva ?? null,
+    regularizado_fisicamente: Boolean(row.regularizado_fisicamente),
+    regularizado_at: row.regularizado_at ?? null,
+    regularizado_por: row.regularizado_por ?? null,
+    regularizacion_motivo: row.regularizacion_motivo ?? null,
+    regularizacion_evidencia: row.regularizacion_evidencia ?? null,
+    regularizado_con_incidencia_regulatoria: Boolean(row.regularizado_con_incidencia_regulatoria)
 } as any);
 
 const pendingPaymentCommands = new Map<string, { commandId: string; expiresAt: number }>();

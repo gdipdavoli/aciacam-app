@@ -125,6 +125,7 @@ export default function EstadisticasPage() {
         let historicalEstimatedCount = 0;
         let anomalyMissingEffectiveCount = 0;
         let indeterminateCount = 0;
+        let regularizedCount = 0;
 
         for (const p of deliveredOrdersAll) {
             const res = resolveStatisticalDispensationDate(p);
@@ -132,6 +133,7 @@ export default function EstadisticasPage() {
             else if (res.source === 'historical_created' || res.source === 'audit') historicalEstimatedCount++;
             else if (res.source === 'anomaly_missing_effective') anomalyMissingEffectiveCount++;
             else indeterminateCount++;
+            if ((p as any).regularizado_fisicamente === true) regularizedCount++;
         }
 
         // Entregas efectivas usando fecha estadística (fecha_entrega_efectiva -> auditoría -> creación previa al 20/11/2026)
@@ -286,6 +288,7 @@ export default function EstadisticasPage() {
             historicalEstimatedCount,
             anomalyMissingEffectiveCount,
             indeterminateCount,
+            regularizedCount,
             gramsVariation: getVariation(totalGrams, prevTotalGrams),
             currentSociosCount,
             lastSociosCount,
@@ -395,6 +398,9 @@ export default function EstadisticasPage() {
                         </p>
                         <p className="text-[11px] opacity-85">
                             Con fecha efectiva verificada: <strong>{stats.effectiveCount}</strong> · Con fecha histórica estimada: <strong>{stats.historicalEstimatedCount}</strong>
+                            {stats.regularizedCount > 0 && (
+                                <> · Entregas regularizadas (pendientes de conciliación física): <strong>{stats.regularizedCount}</strong></>
+                            )}
                             {(stats.anomalyMissingEffectiveCount > 0 || stats.indeterminateCount > 0) && (
                                 <> · Sin fecha determinable / anomalías: <strong>{stats.anomalyMissingEffectiveCount + stats.indeterminateCount}</strong></>
                             )}

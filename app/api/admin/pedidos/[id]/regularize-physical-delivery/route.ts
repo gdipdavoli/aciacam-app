@@ -56,6 +56,8 @@ export async function POST(
             return NextResponse.json({ error: 'La referencia documental o evidencia es obligatoria (mínimo 3 caracteres).' }, { status: 400 });
         }
 
+        // OBS-06: La identidad del administrador siempre se obtiene de la sesión autenticada,
+        // ignorando cualquier parámetro de suplantación enviado por el cliente.
         const { data: adminSocio, error: admErr } = await supabaseAdmin
             .from('socios')
             .select('id, nombre, apellido, rol, status')
@@ -65,6 +67,17 @@ export async function POST(
         if (admErr || !adminSocio || String(adminSocio.rol || '').trim().toLowerCase() !== 'admin' || String(adminSocio.status || '').trim().toLowerCase() !== 'active') {
             return NextResponse.json({ error: 'No se pudo verificar un administrador activo responsable.' }, { status: 403 });
         }
+
+        // OBS-01: Los aportes recibidos se envían dentro de la misma transacción RPC atómica.
+        const rawPayments = Array.isArray(body.payments) ? body.payments : [];
+        const formattedPayments = rawPayments
+            .filter((p: any) => Number(p?.monto ?? p?.amount ?? 0) > 0)
+            .map((p: any) => ({
+                monto: Number(p.monto ?? p.amount ?? 0),
+                medio_de_pago: String(p.medio_de_pago ?? p.method ?? 'efectivo'),
+                concepto: String(p.concepto || 'Aporte social de sostenimiento de cultivo solidario - Regularización entrega física'),
+                referencia: p.referencia ?? p.reference ?? null,
+            }));
 
         const { data, error } = await supabaseAdmin.rpc('admin_regularize_physical_delivery', {
             p_order_id: id,
@@ -76,6 +89,7 @@ export async function POST(
             p_authorizing_admin_id: adminSocio.id,
             p_technical_executor: 'api/admin/pedidos/regularize-physical-delivery',
             p_command_id: commandId,
+            p_payments: formattedPayments,
         });
 
         if (error) {
@@ -88,32 +102,6 @@ export async function POST(
                 ? 400
                 : 400;
             return NextResponse.json({ error: msg }, { status });
-        }
-
-        // Si el administrador también registró aportes recibidos y no había pagos previos en el pedido
-        const payments = Array.isArray(body.payments) ? body.payments : [];
-        if (data?.regularized === true && Number(data?.pagos_count ?? 0) === 0 && payments.length > 0) {
-            const validPayments = payments
-                .filter((p: any) => Number(p?.monto ?? p?.amount ?? 0) > 0 || body.is_bonificado === true)
-                .map((p: any) => ({
-                    pedido_id: id,
-                    socio_id: data.socio_id,
-                    monto: Number(p.monto ?? p.amount ?? 0),
-                    medio_de_pago: String(p.medio_de_pago ?? p.method ?? 'efectivo'),
-                    concepto: String(p.concepto || 'Aporte social de sostenimiento de cultivo solidario - Regularización entrega física'),
-                    referencia: p.referencia ?? p.reference ?? null,
-                    created_by: access.user.id,
-                }));
-            if (validPayments.length > 0) {
-                const { error: payErr } = await supabaseAdmin.from('pagos').insert(validPayments);
-                if (payErr) {
-                    return NextResponse.json({
-                        success: true,
-                        result: data,
-                        paymentWarning: `Entrega regularizada, pero falló el registro de aportes: ${payErr.message}`,
-                    });
-                }
-            }
         }
 
         return NextResponse.json({ success: true, result: data });

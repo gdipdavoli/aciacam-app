@@ -1,6 +1,6 @@
--- INC-EST-03: Registro administrativo de entregas físicas ya realizadas por encima del límite interno
--- Preserva 100% del control transaccional ordinario de límites mensuales (MEJ-03/MEJ-06) e INC-EST-02.
--- No desactiva triggers ni crea excepciones permanentes por socio.
+-- INC-EST-03 (Revisión final OBS-01..OBS-06):
+-- Registro administrativo atómico, seguro y auditado de entregas físicas ya realizadas por encima del límite interno.
+-- Preserva 100% del control transaccional ordinario (MEJ-03/MEJ-06) e INC-EST-02.
 
 CREATE SCHEMA IF NOT EXISTS app_private;
 
@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS app_private.regularization_nonces (
 REVOKE ALL ON SCHEMA app_private FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON TABLE app_private.regularization_nonces FROM PUBLIC, anon, authenticated;
 
+DROP FUNCTION IF EXISTS public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid);
+
 CREATE OR REPLACE FUNCTION public.admin_regularize_physical_delivery(
     p_order_id uuid,
     p_target_status text,
@@ -31,7 +33,8 @@ CREATE OR REPLACE FUNCTION public.admin_regularize_physical_delivery(
     p_confirm_occurred boolean DEFAULT false,
     p_authorizing_admin_id uuid DEFAULT NULL,
     p_technical_executor text DEFAULT NULL,
-    p_command_id uuid DEFAULT NULL
+    p_command_id uuid DEFAULT NULL,
+    p_payments jsonb DEFAULT '[]'::jsonb
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -61,13 +64,25 @@ DECLARE
     v_trans_start date := null;
     v_trans_end date := null;
     v_effective_limit numeric := 40;
+    v_limit_status text := 'accredited';
     v_order_grams numeric := 0;
     v_previous_dispensed numeric := 0;
     v_resulting_dispensed numeric := 0;
     v_excess_grams numeric := 0;
     v_compliance_issues text[] := ARRAY[]::text[];
+    v_regulatory_status text := 'historical_verified_valid';
+    v_repro_doc record;
+    v_has_repro_table boolean := false;
     v_pagos_count integer := 0;
     v_pagos_sum numeric := 0;
+    v_new_payments_count integer := 0;
+    v_new_payments_sum numeric := 0;
+    v_pay_item jsonb;
+    v_pay_monto numeric;
+    v_pay_method text;
+    v_pay_concepto text;
+    v_pay_ref text;
+    v_dup_warnings jsonb := '[]'::jsonb;
     v_existing_reg_audit record;
 BEGIN
     v_is_privileged := (v_jwt_role = 'service_role')
@@ -141,13 +156,22 @@ BEGIN
     IF p_evidence_ref IS NULL OR length(btrim(p_evidence_ref)) < 3 THEN
         RAISE EXCEPTION 'INVALID_EVIDENCE: Referencia documental o evidencia obligatoria (mínimo 3 caracteres)' USING ERRCODE = '22023';
     END IF;
+    IF p_payments IS NOT NULL AND jsonb_typeof(p_payments) <> 'array' THEN
+        RAISE EXCEPTION 'INVALID_PAYMENTS_PAYLOAD: p_payments debe ser un arreglo JSON' USING ERRCODE = '22023';
+    END IF;
 
     SELECT * INTO v_order FROM public.pedidos WHERE id = p_order_id FOR UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'ORDER_NOT_FOUND: Pedido % no encontrado', p_order_id USING ERRCODE = 'P0001';
     END IF;
 
-    -- Idempotencia / bloqueo de regularización duplicada
+    -- OBS-03: Coherencia temporal respecto a la creación del pedido
+    IF v_order.created_at IS NOT NULL AND p_physical_delivered_at < v_order.created_at THEN
+        RAISE EXCEPTION 'INVALID_PHYSICAL_DATE_BEFORE_ORDER_CREATED: La fecha física informada (%) es anterior a la creación del pedido (%). Registrar como incidencia documental para revisión específica.',
+            p_physical_delivered_at, v_order.created_at USING ERRCODE = '22023';
+    END IF;
+
+    -- OBS-01/03: Idempotencia por command_id / bloqueo de regularización duplicada
     IF v_order.estado IN ('entregado', 'retirado') THEN
         IF v_order.regularizado_fisicamente = true AND p_command_id IS NOT NULL THEN
             SELECT id, details INTO v_existing_reg_audit
@@ -163,7 +187,9 @@ BEGIN
                     'idempotent', true,
                     'order_id', p_order_id,
                     'estado', v_order.estado,
-                    'audit_id', v_existing_reg_audit.id
+                    'audit_id', v_existing_reg_audit.id,
+                    'pagos_count', coalesce((v_existing_reg_audit.details->>'resulting_pagos_count')::int, 0),
+                    'pagos_sum', coalesce((v_existing_reg_audit.details->>'resulting_pagos_sum')::numeric, 0)
                 );
             END IF;
         END IF;
@@ -183,21 +209,76 @@ BEGIN
     v_month_start := date_trunc('month', v_ref_date)::date;
     v_next_month_start := (date_trunc('month', v_ref_date) + interval '1 month')::date;
 
-    -- Verificar situación regulatoria correspondiente a la fecha real de entrega
+    -- OBS-03: Detectar posibles entregas duplicadas ya registradas en +/- 24h para el mismo socio e ítems
+    SELECT coalesce(jsonb_agg(jsonb_build_object(
+        'order_id', p.id,
+        'estado', p.estado,
+        'fecha_entrega_efectiva', p.fecha_entrega_efectiva,
+        'total', p.total
+    )), '[]'::jsonb)
+    INTO v_dup_warnings
+    FROM public.pedidos p
+    WHERE p.socio_id = v_order.socio_id
+      AND p.id <> v_order.id
+      AND p.estado IN ('entregado', 'retirado')
+      AND p.fecha_entrega_efectiva IS NOT NULL
+      AND abs(extract(epoch FROM (p.fecha_entrega_efectiva - p_physical_delivered_at))) <= 86400
+      AND p.items = v_order.items;
+
+    -- OBS-02: Verificación regulatoria histórica a v_ref_date (sin confundir estado actual con histórico)
+    SELECT EXISTS (
+        SELECT 1 FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name = 'documentos_socio'
+    ) INTO v_has_repro_table;
+
+    IF v_has_repro_table THEN
+        SELECT d.fecha_emision, d.fecha_vencimiento, d.verificacion_estado
+        INTO v_repro_doc
+        FROM public.documentos_socio d
+        WHERE d.socio_id::text = v_order.socio_id::text
+          AND lower(btrim(coalesce(d.tipo, ''))) LIKE '%reprocann%'
+          AND d.fecha_emision IS NOT NULL
+          AND d.fecha_emision::date <= v_ref_date
+          AND (d.fecha_vencimiento IS NULL OR d.fecha_vencimiento::date >= v_ref_date)
+        ORDER BY d.is_current DESC, d.fecha_emision DESC
+        LIMIT 1;
+    END IF;
+
     IF coalesce(v_socio.bloqueado, false) = true THEN
-        v_compliance_issues := array_append(v_compliance_issues, 'socio_bloqueado');
+        v_compliance_issues := array_append(v_compliance_issues, 'socio_bloqueado_actualmente');
     END IF;
     IF lower(btrim(coalesce(v_socio.reprocann_estado, ''))) = 'rechazado' THEN
         v_compliance_issues := array_append(v_compliance_issues, 'reprocann_rechazado');
-    ELSIF lower(btrim(coalesce(v_socio.reprocann_estado, ''))) <> 'vigente' THEN
-        v_compliance_issues := array_append(v_compliance_issues, 'reprocann_no_vigente');
-    END IF;
-    IF (to_jsonb(v_socio)->>'reprocann_fecha_vencimiento') IS NOT NULL
-       AND NULLIF(btrim(to_jsonb(v_socio)->>'reprocann_fecha_vencimiento'), '')::date < v_ref_date THEN
-        v_compliance_issues := array_append(v_compliance_issues, 'reprocann_vencido_en_fecha_entrega');
     END IF;
 
-    -- Resolver límite vigente aplicable (MEJ-06: individual -> general, y LEAST con transitorio si vigente)
+    IF v_has_repro_table AND v_repro_doc.fecha_emision IS NOT NULL
+       AND (v_repro_doc.fecha_vencimiento IS NULL OR v_repro_doc.fecha_vencimiento::date >= v_ref_date)
+       AND coalesce(v_repro_doc.verificacion_estado, '') <> 'rechazado' THEN
+        -- Existe documento REPROCANN que cubría la fecha física informada
+        IF coalesce(array_length(v_compliance_issues, 1), 0) > 0 THEN
+            v_regulatory_status := 'historical_inconsistency';
+        ELSE
+            v_regulatory_status := 'historical_verified_valid';
+        END IF;
+    ELSIF (to_jsonb(v_socio)->>'reprocann_fecha_alta') IS NOT NULL
+          AND (to_jsonb(v_socio)->>'reprocann_fecha_vencimiento') IS NOT NULL THEN
+        IF NULLIF(btrim(to_jsonb(v_socio)->>'reprocann_fecha_alta'), '')::date <= v_ref_date
+           AND NULLIF(btrim(to_jsonb(v_socio)->>'reprocann_fecha_vencimiento'), '')::date >= v_ref_date
+           AND lower(btrim(coalesce(v_socio.reprocann_estado, ''))) = 'vigente'
+           AND coalesce(v_socio.bloqueado, false) = false THEN
+            v_regulatory_status := 'historical_verified_valid';
+        ELSE
+            IF NULLIF(btrim(to_jsonb(v_socio)->>'reprocann_fecha_vencimiento'), '')::date < v_ref_date THEN
+                v_compliance_issues := array_append(v_compliance_issues, 'reprocann_vencido_en_fecha_entrega');
+            END IF;
+            v_regulatory_status := 'historical_inconsistency';
+        END IF;
+    ELSE
+        v_compliance_issues := array_append(v_compliance_issues, 'situacion_historica_no_verificable');
+        v_regulatory_status := 'historical_unverifiable';
+    END IF;
+
+    -- OBS-04: Resolver límite vigente y distinguir si pudo modificarse después de p_physical_delivered_at
     SELECT COALESCE(NULLIF(value #>> '{}', '')::numeric, 40) INTO v_general_limit
     FROM public.global_configs WHERE key = 'limite_gramos_max';
 
@@ -208,6 +289,17 @@ BEGIN
     ELSE
         v_base_limit := GREATEST(COALESCE(v_general_limit, 40), 0);
         v_limit_mode := 'general';
+    END IF;
+
+    IF (to_jsonb(v_socio)->>'limite_mensual_actualizado_at') IS NOT NULL
+       AND (to_jsonb(v_socio)->>'limite_mensual_actualizado_at')::timestamptz > p_physical_delivered_at THEN
+        v_limit_status := 'unaccredited_limit_modified_after_delivery';
+    ELSIF EXISTS (
+        SELECT 1 FROM public.global_configs
+        WHERE key IN ('limite_gramos_max', 'limite_transitorio_activo', 'limite_transitorio_gramos')
+          AND updated_at > p_physical_delivered_at
+    ) THEN
+        v_limit_status := 'unaccredited_global_limit_modified_after_delivery';
     END IF;
 
     SELECT COALESCE((value #>> '{}')::boolean, false) INTO v_trans_active
@@ -261,7 +353,7 @@ BEGIN
             regularizado_por = v_auth_admin_socio_id,
             regularizacion_motivo = btrim(p_reason),
             regularizacion_evidencia = btrim(p_evidence_ref),
-            regularizado_con_incidencia_regulatoria = (coalesce(array_length(v_compliance_issues, 1), 0) > 0)
+            regularizado_con_incidencia_regulatoria = (v_regulatory_status <> 'historical_verified_valid')
         WHERE id = p_order_id;
     EXCEPTION WHEN OTHERS THEN
         DELETE FROM app_private.regularization_nonces WHERE txid = txid_current() AND order_id = p_order_id;
@@ -270,8 +362,42 @@ BEGIN
 
     DELETE FROM app_private.regularization_nonces WHERE txid = txid_current() AND order_id = p_order_id;
 
-    -- Si existe inconsistencia regulatoria, registrar incidencia separada para revisión administrativa/legal
-    IF coalesce(array_length(v_compliance_issues, 1), 0) > 0 THEN
+    -- OBS-01: Inserción atómica de nuevos aportes recibidos dentro de la misma transacción
+    IF p_payments IS NOT NULL AND jsonb_array_length(p_payments) > 0 THEN
+        FOR v_pay_item IN SELECT value FROM jsonb_array_elements(p_payments)
+        LOOP
+            v_pay_monto := coalesce(NULLIF(btrim(coalesce(v_pay_item->>'monto', v_pay_item->>'amount', '')), '')::numeric, 0);
+            IF v_pay_monto <= 0 THEN
+                RAISE EXCEPTION 'INVALID_PAYMENT_AMOUNT: Cada aporte debe ser mayor a 0' USING ERRCODE = '22023';
+            END IF;
+            v_pay_method := coalesce(nullif(btrim(coalesce(v_pay_item->>'medio_de_pago', v_pay_item->>'method', '')), ''), 'efectivo');
+            v_pay_concepto := coalesce(nullif(btrim(coalesce(v_pay_item->>'concepto', '')), ''), 'Aporte social de sostenimiento de cultivo solidario - Regularización entrega física');
+            v_pay_ref := nullif(btrim(coalesce(v_pay_item->>'referencia', v_pay_item->>'reference', '')), '');
+
+            INSERT INTO public.pagos (
+                pedido_id,
+                socio_id,
+                monto,
+                medio_de_pago,
+                concepto,
+                referencia,
+                created_by
+            ) VALUES (
+                p_order_id,
+                v_order.socio_id,
+                v_pay_monto,
+                v_pay_method,
+                v_pay_concepto,
+                v_pay_ref,
+                v_auth_admin_uid
+            );
+            v_new_payments_count := v_new_payments_count + 1;
+            v_new_payments_sum := v_new_payments_sum + v_pay_monto;
+        END LOOP;
+    END IF;
+
+    -- OBS-02: Incidencia separada si hay inconsistencia regulatoria o situación histórica no verificable
+    IF v_regulatory_status <> 'historical_verified_valid' THEN
         INSERT INTO public.audit_logs (
             user_id,
             actor_socio_id,
@@ -289,6 +415,7 @@ BEGIN
                 'socio_id', v_order.socio_id,
                 'physical_delivered_at', p_physical_delivered_at,
                 'physical_date_san_luis', v_ref_date,
+                'regulatory_status', v_regulatory_status,
                 'compliance_issues', v_compliance_issues,
                 'authorizing_admin_socio_id', v_auth_admin_socio_id,
                 'technical_executor', v_tech_exec,
@@ -324,19 +451,28 @@ BEGIN
             'registered_at', v_registered_at,
             'reason', btrim(p_reason),
             'evidence_ref', btrim(p_evidence_ref),
-            'effective_limit', v_effective_limit,
+            'current_effective_limit', v_effective_limit,
             'limit_mode', v_limit_mode,
+            'historical_limit_status', v_limit_status,
             'previous_dispensed_grams', v_previous_dispensed,
             'regularized_grams', v_order_grams,
             'resulting_dispensed_grams', v_resulting_dispensed,
             'excess_grams', v_excess_grams,
             'previous_status', v_order.estado,
             'new_status', p_target_status,
-            'pagos_count', v_pagos_count,
-            'pagos_sum', v_pagos_sum,
+            'previous_pagos_count', v_pagos_count,
+            'previous_pagos_sum', v_pagos_sum,
+            'new_payments_count', v_new_payments_count,
+            'new_payments_sum', v_new_payments_sum,
+            'resulting_pagos_count', v_pagos_count + v_new_payments_count,
+            'resulting_pagos_sum', v_pagos_sum + v_new_payments_sum,
+            'order_total', coalesce(v_order.total, 0),
+            'financial_difference', coalesce(v_order.total, 0) - (v_pagos_sum + v_new_payments_sum),
             'stock_impact', 'none_already_reserved',
+            'regulatory_status', v_regulatory_status,
             'compliance_issues', v_compliance_issues,
-            'compliance_incident_logged', (coalesce(array_length(v_compliance_issues, 1), 0) > 0),
+            'compliance_incident_logged', (v_regulatory_status <> 'historical_verified_valid'),
+            'duplicate_warnings', v_dup_warnings,
             'command_id', p_command_id,
             'previous_order_snapshot', to_jsonb(v_order)
         )
@@ -353,22 +489,28 @@ BEGIN
         'physical_delivered_at', p_physical_delivered_at,
         'registered_at', v_registered_at,
         'effective_limit', v_effective_limit,
+        'historical_limit_status', v_limit_status,
         'previous_dispensed_grams', v_previous_dispensed,
         'regularized_grams', v_order_grams,
         'resulting_dispensed_grams', v_resulting_dispensed,
         'excess_grams', v_excess_grams,
-        'pagos_count', v_pagos_count,
-        'pagos_sum', v_pagos_sum,
-        'compliance_issues', v_compliance_issues
+        'previous_pagos_count', v_pagos_count,
+        'previous_pagos_sum', v_pagos_sum,
+        'new_payments_count', v_new_payments_count,
+        'new_payments_sum', v_new_payments_sum,
+        'pagos_count', v_pagos_count + v_new_payments_count,
+        'pagos_sum', v_pagos_sum + v_new_payments_sum,
+        'financial_difference', coalesce(v_order.total, 0) - (v_pagos_sum + v_new_payments_sum),
+        'regulatory_status', v_regulatory_status,
+        'compliance_issues', v_compliance_issues,
+        'duplicate_warnings', v_dup_warnings
     );
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid) TO service_role;
+REVOKE ALL ON FUNCTION public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid, jsonb) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid, jsonb) TO service_role;
 
--- Actualizar fn_mej03_enforce_monthly_limit para permitir únicamente regularización física con nonce privado
--- (mantiene intactos MEJ-06, INC-EST-02 y todo el control ordinario de límites).
 CREATE OR REPLACE FUNCTION public.fn_mej03_enforce_monthly_limit()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -417,7 +559,6 @@ BEGIN
         RETURN NEW;
     END IF;
 
-    -- INC-EST-02: rectificación de peso con nonce privado
     IF TG_OP = 'UPDATE'
        AND OLD.estado IS NOT DISTINCT FROM NEW.estado
        AND EXISTS (
@@ -433,7 +574,6 @@ BEGIN
         RETURN NEW;
     END IF;
 
-    -- INC-EST-03: regularización documental de entrega física ya realizada (solo con nonce privado, sin cambiar items ni socio)
     IF TG_OP = 'UPDATE'
        AND OLD.estado NOT IN ('entregado', 'retirado', 'cancelado')
        AND NEW.estado IN ('entregado', 'retirado')
@@ -530,7 +670,6 @@ $$;
 
 REVOKE ALL ON FUNCTION public.fn_mej03_enforce_monthly_limit() FROM PUBLIC, anon, authenticated;
 
--- Actualizar enforce_order_operator para permitir regularización física vía service_role con nonce privado
 CREATE OR REPLACE FUNCTION public.enforce_order_operator()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -582,7 +721,6 @@ BEGIN
 END
 $function$;
 
--- Actualizar enforce_finalization_eligibility (si existe) para delegar incidencias regulatorias al registro separado en regularización física
 DO $$
 BEGIN
     IF EXISTS (

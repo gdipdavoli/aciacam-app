@@ -31,13 +31,14 @@ async function main() {
       CREATE OR REPLACE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql STABLE AS $$ SELECT COALESCE(NULLIF(current_setting('request.jwt.claims', true), ''), '{}')::jsonb $$;
       CREATE TABLE public.global_configs (key text PRIMARY KEY, value jsonb, updated_at timestamptz DEFAULT now());
       CREATE TABLE public.products (id uuid PRIMARY KEY, nombre text, tipo text, peso_gramos numeric, stock_disponible integer, last_audit_note text, last_audit_order_id uuid);
-      CREATE TABLE public.socios (id uuid PRIMARY KEY, auth_user_id uuid, nombre text, rol text, status text, bloqueado boolean DEFAULT false, reprocann_estado text DEFAULT 'vigente', reprocann_fecha_vencimiento date DEFAULT '2027-12-31');
+      CREATE TABLE public.socios (id uuid PRIMARY KEY, auth_user_id uuid, nombre text, rol text, status text, bloqueado boolean DEFAULT false, reprocann_estado text DEFAULT 'vigente', reprocann_fecha_alta date DEFAULT '2025-01-01', reprocann_fecha_vencimiento date DEFAULT '2027-12-31', limite_mensual_actualizado_at timestamptz);
+      CREATE TABLE public.documentos_socio (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), socio_id uuid REFERENCES public.socios(id), tipo text, fecha_emision date, fecha_vencimiento date, verificacion_estado text DEFAULT 'aprobado', is_current boolean DEFAULT true);
       CREATE TABLE public.pedidos (
         id uuid PRIMARY KEY, socio_id uuid REFERENCES public.socios(id), estado text NOT NULL, archivado boolean DEFAULT false,
         items jsonb NOT NULL, total numeric DEFAULT 0, fecha_entrega_efectiva timestamptz, created_at timestamptz DEFAULT now(),
         created_by_user_id uuid, origen text DEFAULT 'socio', tipo_pedido text DEFAULT 'retiro_sede', direccion_entrega text, localidad text, motivo_admin text
       );
-      CREATE TABLE public.pagos (id uuid PRIMARY KEY, pedido_id uuid, monto numeric);
+      CREATE TABLE public.pagos (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), pedido_id uuid, socio_id uuid, monto numeric, medio_de_pago text, concepto text, referencia text, created_by uuid);
       CREATE TABLE public.audit_logs (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, actor_socio_id uuid, action text, entity_type text, entity_id text, details jsonb, created_at timestamptz DEFAULT now());
       CREATE TABLE public.dispensation_exceptions (id uuid PRIMARY KEY, socio_id uuid NOT NULL, consumed_at timestamptz, expires_at timestamptz NOT NULL);
       CREATE OR REPLACE FUNCTION public.order_stock_quantities(p_items jsonb) RETURNS TABLE(product_id uuid, quantity bigint) LANGUAGE sql IMMUTABLE AS $$
@@ -85,7 +86,7 @@ async function main() {
       JSON.stringify([{ productoId: pFlor10, cantidad: 4, peso_gramos: 10 }]),
       JSON.stringify([{ productoId: pFlor5, cantidad: 1, peso_gramos: 5 }]),
     ]);
-    await pg.query(`INSERT INTO public.pagos VALUES ('00000000-0000-4000-8000-00000000b001', $1, 50000)`, [o2]);
+    await pg.query(`INSERT INTO public.pagos (id, pedido_id, socio_id, monto, medio_de_pago, concepto) VALUES ('00000000-0000-4000-8000-00000000b001', $1, $2, 20000, 'efectivo', 'Aporte parcial previo')`, [o2, sTarget]);
 
     await pg.query(`UPDATE public.pedidos SET estado = 'retirado' WHERE id = $1`, [o1]);
     console.log('✓ Test 1: Entrega normal dentro del límite (40g) OK');
@@ -99,88 +100,113 @@ async function main() {
     // 6. Security: anon / authenticated revoked on admin_regularize_physical_delivery
     const privs = await pg.query(`
       SELECT
-        has_function_privilege('anon', 'public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid)', 'EXECUTE') AS anon_e,
-        has_function_privilege('authenticated', 'public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid)', 'EXECUTE') AS auth_e
+        has_function_privilege('anon', 'public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid, jsonb)', 'EXECUTE') AS anon_e,
+        has_function_privilege('authenticated', 'public.admin_regularize_physical_delivery(uuid, text, timestamptz, text, text, boolean, uuid, text, uuid, jsonb)', 'EXECUTE') AS auth_e
     `);
     assert.equal(privs.rows[0].anon_e, false);
     assert.equal(privs.rows[0].auth_e, false);
     console.log('✓ Test 6: Permisos revocados para anon/authenticated OK');
 
-    // 4, 5. Reject missing evidence, missing confirmation, and future date
+    // 4, 5. Reject missing evidence, missing confirmation, future date, and date BEFORE order created_at
     await pg.query(`SELECT set_config('request.jwt.claims', jsonb_build_object('role', 'service_role')::text, false)`);
-    const pastIso = new Date(Date.now() - 3600_000).toISOString();
+    await pg.query(`UPDATE public.pedidos SET created_at = now() - interval '2 days' WHERE id IN ($1, $2, $3)`, [o1, o2, o3]);
+    const validPastIso = new Date(Date.now() - 3600_000).toISOString();
+    const beforeCreatedIso = new Date(Date.now() - 5 * 86400_000).toISOString();
     const futureIso = new Date(Date.now() + 3600_000).toISOString();
 
-    let eNoConf = '', eNoEvid = '', eFuture = '';
-    try { await pg.query(`SELECT public.admin_regularize_physical_delivery($1, 'retirado', $2, 'Motivo valido', 'Cuaderno p.10', false, $3, 'pg17-runner')`, [o2, pastIso, sAdmin]); } catch (e: any) { eNoConf = e.message; }
-    try { await pg.query(`SELECT public.admin_regularize_physical_delivery($1, 'retirado', $2, 'Motivo valido', '', true, $3, 'pg17-runner')`, [o2, pastIso, sAdmin]); } catch (e: any) { eNoEvid = e.message; }
+    let eNoConf = '', eNoEvid = '', eFuture = '', eBeforeCreated = '', eFakeAdmin = '', eBadPay = '';
+    try { await pg.query(`SELECT public.admin_regularize_physical_delivery($1, 'retirado', $2, 'Motivo valido', 'Cuaderno p.10', false, $3, 'pg17-runner')`, [o2, validPastIso, sAdmin]); } catch (e: any) { eNoConf = e.message; }
+    try { await pg.query(`SELECT public.admin_regularize_physical_delivery($1, 'retirado', $2, 'Motivo valido', '', true, $3, 'pg17-runner')`, [o2, validPastIso, sAdmin]); } catch (e: any) { eNoEvid = e.message; }
     try { await pg.query(`SELECT public.admin_regularize_physical_delivery($1, 'retirado', $2, 'Motivo valido', 'Cuaderno p.10', true, $3, 'pg17-runner')`, [o2, futureIso, sAdmin]); } catch (e: any) { eFuture = e.message; }
+    try { await pg.query(`SELECT public.admin_regularize_physical_delivery($1, 'retirado', $2, 'Motivo valido', 'Cuaderno p.10', true, $3, 'pg17-runner')`, [o2, beforeCreatedIso, sAdmin]); } catch (e: any) { eBeforeCreated = e.message; }
+    try { await pg.query(`SELECT public.admin_regularize_physical_delivery($1, 'retirado', $2, 'Motivo valido', 'Cuaderno p.10', true, $3, 'pg17-runner')`, [o2, validPastIso, sTarget]); } catch (e: any) { eFakeAdmin = e.message; }
+    try { await pg.query(`SELECT public.admin_regularize_physical_delivery($1, 'retirado', $2, 'Motivo valido', 'Cuaderno p.10', true, $3, 'pg17-runner', gen_random_uuid(), '[{"monto": -10}]'::jsonb)`, [o2, validPastIso, sAdmin]); } catch (e: any) { eBadPay = e.message; }
     assert.ok(eNoConf.includes('CONFIRMATION_REQUIRED'));
     assert.ok(eNoEvid.includes('INVALID_EVIDENCE'));
     assert.ok(eFuture.includes('INVALID_PHYSICAL_DATE'));
-    console.log('✓ Tests 4, 5: Rechazo sin confirmación/evidencia y rechazo de fecha futura OK');
+    assert.ok(eBeforeCreated.includes('INVALID_PHYSICAL_DATE_BEFORE_ORDER_CREATED'));
+    assert.ok(eFakeAdmin.includes('UNAUTHORIZED_REGULARIZATION_ADMIN'));
+    assert.ok(eBadPay.includes('INVALID_PAYMENT_AMOUNT'));
+    const o2StillPend = await pg.query(`SELECT estado FROM public.pedidos WHERE id = $1`, [o2]);
+    assert.equal(o2StillPend.rows[0].estado, 'pendiente');
+    console.log('✓ Tests 1, 4, 5, 7, 8, 13: Rechazos (sin confirmación/evidencia, fecha futura, anterior a creación, suplantación y rollback ante fallo de aporte) OK');
 
-    // 3, 8, 9, 10, 13. Regularize o2 (5g) -> total 45g, no stock/payment duplication, socio limit preserved
+    // 3, 8, 9, 10, 13. Regularize o2 (5g) WITH atomic remaining payment (30000) on top of prior 20000 -> total 50000
     const cmdId = '00000000-0000-4000-8000-00000000c001';
     const rReg = await pg.query(
-      `SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Entrega en sede no cerrada en sistema', 'Cuaderno fisico p.12', true, $3::uuid, 'pg17-runner', $4::uuid) AS res`,
-      [o2, pastIso, sAdmin, cmdId]
+      `SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Entrega en sede no cerrada en sistema', 'Cuaderno fisico p.12', true, $3::uuid, 'pg17-runner', $4::uuid, '[{"monto": 30000, "medio_de_pago": "efectivo"}]'::jsonb) AS res`,
+      [o2, validPastIso, sAdmin, cmdId]
     );
     assert.equal(rReg.rows[0].res.regularized, true);
     assert.equal(Number(rReg.rows[0].res.resulting_dispensed_grams), 45);
     assert.equal(Number(rReg.rows[0].res.excess_grams), 5);
-    assert.equal(Number(rReg.rows[0].res.pagos_count), 1);
+    assert.equal(Number(rReg.rows[0].res.previous_pagos_count), 1);
+    assert.equal(Number(rReg.rows[0].res.new_payments_count), 1);
+    assert.equal(Number(rReg.rows[0].res.pagos_count), 2);
+    assert.equal(Number(rReg.rows[0].res.pagos_sum), 50000);
+    assert.equal(Number(rReg.rows[0].res.financial_difference), 0);
 
     const stockAfter = await pg.query(`SELECT stock_disponible FROM public.products WHERE id = $1`, [pFlor5]);
-    assert.equal(Number(stockAfter.rows[0].stock_disponible), 95); // unchanged!
+    assert.equal(Number(stockAfter.rows[0].stock_disponible), 95);
     const socioAfter = await pg.query(`SELECT limite_mensual_modo, limite_mensual_gramos FROM public.socios WHERE id = $1`, [sTarget]);
-    assert.equal(socioAfter.rows[0].limite_mensual_modo, 'general'); // limit NOT raised!
+    assert.equal(socioAfter.rows[0].limite_mensual_modo, 'general');
 
-    // 7. Duplicate regularization blocked (different cmdId) and same cmdId is idempotent
     const rIdem = await pg.query(
-      `SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Entrega en sede no cerrada en sistema', 'Cuaderno fisico p.12', true, $3::uuid, 'pg17-runner', $4::uuid) AS res`,
-      [o2, pastIso, sAdmin, cmdId]
+      `SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Entrega en sede no cerrada en sistema', 'Cuaderno fisico p.12', true, $3::uuid, 'pg17-runner', $4::uuid, '[{"monto": 30000}]'::jsonb) AS res`,
+      [o2, validPastIso, sAdmin, cmdId]
     );
     assert.equal(rIdem.rows[0].res.idempotent, true);
+    const pagosCountAfterIdem = await pg.query(`SELECT count(*)::int AS c FROM public.pagos WHERE pedido_id = $1`, [o2]);
+    assert.equal(pagosCountAfterIdem.rows[0].c, 2);
     let eDup = '';
     try {
       await pg.query(
         `SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Otro intento', 'Cuaderno p.12', true, $3::uuid, 'pg17-runner', gen_random_uuid())`,
-        [o2, pastIso, sAdmin]
+        [o2, validPastIso, sAdmin]
       );
     } catch (e: any) { eDup = e.message; }
     assert.ok(eDup.includes('ORDER_ALREADY_REGULARIZED_OR_FINALIZED'));
-    console.log('✓ Tests 3, 7, 8, 9, 10, 13: Regularización, idempotencia, límite intacto y sin duplicación stock/pagos OK');
+    console.log('✓ Tests 3, 5, 14: Regularización atómica con aporte parcial previo, idempotencia sin duplicación y límite intacto OK');
 
-    // 12. Concurrency on o3: two simultaneous regularizations -> 1 succeeds, 1 rejects
     const c1 = mkClient(); const c2 = mkClient();
     await Promise.all([c1.connect(), c2.connect()]);
     try {
       await c1.query(`SELECT set_config('request.jwt.claims', jsonb_build_object('role', 'service_role')::text, false)`);
       await c2.query(`SELECT set_config('request.jwt.claims', jsonb_build_object('role', 'service_role')::text, false)`);
       const resC = await Promise.allSettled([
-        c1.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Conc 1', 'Cuaderno p.13', true, $3::uuid, 'pg17-c1', gen_random_uuid())`, [o3, pastIso, sAdmin]),
-        c2.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Conc 2', 'Cuaderno p.13', true, $3::uuid, 'pg17-c2', gen_random_uuid())`, [o3, pastIso, sAdmin]),
+        c1.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Conc 1', 'Cuaderno p.13', true, $3::uuid, 'pg17-c1', gen_random_uuid()) AS res`, [o3, validPastIso, sAdmin]),
+        c2.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Conc 2', 'Cuaderno p.13', true, $3::uuid, 'pg17-c2', gen_random_uuid()) AS res`, [o3, validPastIso, sAdmin]),
       ]);
       assert.equal(resC.filter(r => r.status === 'fulfilled').length, 1);
       assert.equal(resC.filter(r => r.status === 'rejected').length, 1);
+      const okRes = (resC.find(r => r.status === 'fulfilled') as any).value.rows[0].res;
+      assert.ok(Array.isArray(okRes.duplicate_warnings) && okRes.duplicate_warnings.length >= 1, 'Debe advertir posible duplicado con o2');
     } finally {
       await Promise.all([c1.end(), c2.end()]);
     }
-    console.log('✓ Test 12: Concurrencia serializada OK');
+    console.log('✓ Tests 6, 9: Concurrencia serializada y advertencia de posible duplicación OK');
 
-    // 17. Separate compliance incident for blocked/expired socio
     const oInc = '00000000-0000-4000-8000-000000000304';
-    await pg.query(`INSERT INTO public.pedidos (id, socio_id, estado, items, total) VALUES ($1, $2, 'pendiente', $3::jsonb, 50000)`, [oInc, sBlocked, JSON.stringify([{ productoId: pFlor5, cantidad: 1, peso_gramos: 5 }])]);
-    const rInc = await pg.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Hecho fisico a revisar', 'Acta #99', true, $3::uuid, 'pg17-runner', gen_random_uuid()) AS res`, [oInc, pastIso, sAdmin]);
-    assert.ok(rInc.rows[0].res.compliance_issues.includes('socio_bloqueado'));
+    await pg.query(`UPDATE public.socios SET limite_mensual_actualizado_at = now() WHERE id = $1`, [sBlocked]);
+    await pg.query(`INSERT INTO public.pedidos (id, socio_id, estado, items, total, created_at) VALUES ($1, $2, 'pendiente', $3::jsonb, 50000, now() - interval '2 days')`, [oInc, sBlocked, JSON.stringify([{ productoId: pFlor5, cantidad: 1, peso_gramos: 5 }])]);
+    const rInc = await pg.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Hecho fisico a revisar', 'Acta #99', true, $3::uuid, 'pg17-runner', gen_random_uuid()) AS res`, [oInc, validPastIso, sAdmin]);
+    assert.ok(rInc.rows[0].res.compliance_issues.includes('socio_bloqueado_actualmente'));
     assert.ok(rInc.rows[0].res.compliance_issues.includes('reprocann_vencido_en_fecha_entrega'));
+    assert.equal(rInc.rows[0].res.historical_limit_status, 'unaccredited_limit_modified_after_delivery');
     const incAudit = await pg.query(`SELECT details FROM public.audit_logs WHERE action = 'REGULARIZATION_COMPLIANCE_INCIDENT' AND entity_id = $1`, [oInc]);
     assert.equal(incAudit.rows.length, 1);
     assert.equal(incAudit.rows[0].details.authorized_dispensation, false);
-    console.log('✓ Test 17: Inconsistencia regulatoria registrada en incidencia separada OK');
 
-    // 15. INC-EST-02 compatibility + 16. Historical stats compatibility
+    const sHistOk = '00000000-0000-4000-8000-000000000104';
+    await pg.query(`INSERT INTO public.socios (id, auth_user_id, nombre, rol, status, bloqueado, reprocann_estado, reprocann_fecha_vencimiento, limite_mensual_modo) VALUES ($1, gen_random_uuid(), 'Socio Hist', 'socio', 'active', false, 'vencido', '2025-12-01', 'general')`, [sHistOk]);
+    await pg.query(`INSERT INTO public.documentos_socio (socio_id, tipo, fecha_emision, fecha_vencimiento, verificacion_estado, is_current) VALUES ($1, 'reprocann', '2024-01-01', (now() - interval '1 day')::date, 'aprobado', true)`, [sHistOk]);
+    const oHist = '00000000-0000-4000-8000-000000000305';
+    const tenDaysAgo = new Date(Date.now() - 10 * 86400_000).toISOString();
+    await pg.query(`INSERT INTO public.pedidos (id, socio_id, estado, items, total, created_at) VALUES ($1, $2, 'pendiente', $3::jsonb, 50000, now() - interval '12 days')`, [oHist, sHistOk, JSON.stringify([{ productoId: pFlor5, cantidad: 1, peso_gramos: 5 }])]);
+    const rHist = await pg.query(`SELECT public.admin_regularize_physical_delivery($1::uuid, 'retirado', $2::timestamptz, 'Vigente al entregar', 'Acta #100', true, $3::uuid, 'pg17-runner', gen_random_uuid()) AS res`, [oHist, tenDaysAgo, sAdmin]);
+    assert.equal(rHist.rows[0].res.regulatory_status, 'historical_verified_valid');
+    console.log('✓ Tests 10, 11, 12: Verificación regulatoria histórica, límite modificado post-entrega e incidencia separada OK');
+
     const rRect = await pg.query(`SELECT public.admin_rectify_order_item_weight($1::uuid, $2::uuid, 5::numeric, 10::numeric, 'INC-EST-02 post EST-03'::text, $3::uuid, 'pg17-runner'::text, 'INC-EST-02'::text) AS res`, [o2, pFlor5, sAdmin]);
     assert.equal(rRect.rows[0].res.rectified, true);
 
@@ -189,7 +215,7 @@ async function main() {
       pedidos: allOrders,
       productos: [{ id: pFlor10, tipo: 'flor', peso_gramos: 10, nombre: 'Bruce Banner 10G' }, { id: pFlor5, tipo: 'flor', peso_gramos: 5, nombre: 'Blue Dream 5G' }],
       pagos: [],
-      selectedYear: new Date(pastIso).getFullYear(),
+      selectedYear: new Date(validPastIso).getFullYear(),
       metric: 'gramos',
     });
     assert.equal(tsStats.quality.regularizedCount, 2);

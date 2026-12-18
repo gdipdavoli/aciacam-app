@@ -379,6 +379,43 @@ export default function OrderDetailsPage() {
             {/* ... (sections same) ... */}
             <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '1.5rem' }}>
 
+                {(order as any).regularizado_fisicamente && (
+                    <section style={{
+                        backgroundColor: 'rgba(245, 158, 11, 0.08)',
+                        borderRadius: 'var(--radius)',
+                        border: '1px solid rgba(245, 158, 11, 0.45)',
+                        padding: '1.25rem',
+                        marginBottom: '1.25rem'
+                    }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.75rem' }}>
+                            <h3 style={{ fontWeight: 700, fontSize: '0.95rem', color: '#92400e', margin: 0 }}>
+                                Regularización documental de entrega física
+                            </h3>
+                            <span style={{ fontSize: '0.75rem', fontWeight: 700, padding: '0.2rem 0.6rem', borderRadius: '9999px', backgroundColor: 'rgba(245, 158, 11, 0.18)', color: '#92400e' }}>
+                                {(order as any).regularizado_con_incidencia_regulatoria ? 'Con incidencia regulatoria (revisión pendiente)' : 'Pendiente de conciliación física'}
+                            </span>
+                        </div>
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.75rem', fontSize: '0.82rem' }}>
+                            <div>
+                                <div style={{ color: 'hsl(var(--muted-foreground))', fontSize: '0.72rem' }}>Fecha real de entrega</div>
+                                <div style={{ fontWeight: 600 }}>{(order as any).fecha_entrega_efectiva ? new Date((order as any).fecha_entrega_efectiva).toLocaleString('es-AR') : '—'}</div>
+                            </div>
+                            <div>
+                                <div style={{ color: 'hsl(var(--muted-foreground))', fontSize: '0.72rem' }}>Fecha de registración</div>
+                                <div style={{ fontWeight: 600 }}>{(order as any).regularizado_at ? new Date((order as any).regularizado_at).toLocaleString('es-AR') : '—'}</div>
+                            </div>
+                            <div>
+                                <div style={{ color: 'hsl(var(--muted-foreground))', fontSize: '0.72rem' }}>Referencia documental</div>
+                                <div style={{ fontWeight: 600 }}>{(order as any).regularizacion_evidencia || '—'}</div>
+                            </div>
+                            <div>
+                                <div style={{ color: 'hsl(var(--muted-foreground))', fontSize: '0.72rem' }}>Motivo</div>
+                                <div style={{ fontWeight: 600 }}>{(order as any).regularizacion_motivo || '—'}</div>
+                            </div>
+                        </div>
+                    </section>
+                )}
+
                 {/* Datos del Pedido */}
                 <section style={{
                     backgroundColor: 'hsl(var(--card))',
