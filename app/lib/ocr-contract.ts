@@ -557,10 +557,24 @@ function findFieldPageAndEvidence(pages: string[], value: string | undefined): {
     if (!value || !pages || pages.length === 0) return {};
     const needle = value.trim();
     const digitsOnly = needle.replace(/\D/g, '');
+    const isoDate = needle.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    const dateVariants = isoDate
+        ? [
+            `${isoDate[3]}/${isoDate[2]}/${isoDate[1]}`,
+            `${isoDate[3]}-${isoDate[2]}-${isoDate[1]}`,
+            `${Number(isoDate[3])}/${Number(isoDate[2])}/${isoDate[1]}`,
+          ]
+        : [];
     for (let i = 0; i < pages.length; i++) {
         const pageText = pages[i] || '';
         const lower = pageText.toLowerCase();
         let idx = lower.indexOf(needle.toLowerCase());
+        if (idx < 0 && dateVariants.length > 0) {
+            for (const dv of dateVariants) {
+                idx = pageText.indexOf(dv);
+                if (idx >= 0) break;
+            }
+        }
         if (idx < 0 && digitsOnly.length >= 6) {
             idx = pageText.replace(/\./g, '').indexOf(digitsOnly);
         }
@@ -588,34 +602,80 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
     const fnLower = (filename || '').toLowerCase();
     const textLower = cleanText.toLowerCase();
 
-    // 1. Detección de tipo de documento (sin inferir campos ausentes)
+    // 1. Detección de tipo de documento exclusivamente desde evidencia documental (nunca por nombre de archivo)
     let docType: DetectedDocType = 'desconocido';
+    const headerLower = textLower.slice(0, 350);
 
-    if (
-        textLower.includes('consentimiento') ||
-        textLower.includes('bilateral') ||
-        textLower.includes('declaracion jurada') ||
-        textLower.includes('declaración jurada') ||
+    const hasReprocannBrand = textLower.includes('reprocann') || textLower.includes('programa de cannabis');
+    const hasReprocannHeader = headerLower.includes('reprocann') || headerLower.includes('programa de cannabis');
+    const hasReprocannCredFields =
+        textLower.includes('credencial') ||
+        textLower.includes('carnet') ||
+        textLower.includes('certificado') ||
+        textLower.includes('vigente') ||
+        /(?:n[°ºo\.]?\s*de\s*tr[aá]mite|nro\.?\s*de\s*tr[aá]mite|n[uú]mero\s*de\s*tr[aá]mite)/i.test(textLower) ||
+        /(?:v[aá]lido\s+hasta|fecha\s+de\s+emisi[oó]n)/i.test(textLower);
+
+    const hasConsentHeader =
+        headerLower.includes('consentimiento informado') ||
+        headerLower.includes('consentimiento bilateral') ||
+        headerLower.includes('declaracion jurada') ||
+        headerLower.includes('declaración jurada');
+    const hasConsentBody =
+        textLower.includes('consentimiento informado') ||
+        textLower.includes('consentimiento bilateral') ||
         textLower.includes('riesgos y beneficios') ||
-        fnLower.includes('consentimiento')
-    ) {
+        textLower.includes('declaracion jurada') ||
+        textLower.includes('declaración jurada');
+
+    const hasConstanciaHeader =
+        headerLower.includes('constancia de tramite') ||
+        headerLower.includes('constancia de trámite') ||
+        headerLower.includes('tramite en curso') ||
+        headerLower.includes('trámite en curso');
+    const hasConstanciaBody =
+        textLower.includes('constancia') ||
+        textLower.includes('tramite en curso') ||
+        textLower.includes('trámite en curso');
+
+    const hasDniMarkers =
+        textLower.includes('registro nacional de las personas') ||
+        textLower.includes('renaper') ||
+        textLower.includes('documento nacional de identidad');
+
+    const hasRecetaMarkers =
+        textLower.includes('receta') ||
+        textLower.includes('prescripcion') ||
+        textLower.includes('prescripción') ||
+        textLower.includes('indicacion medica') ||
+        textLower.includes('indicación médica');
+
+    const strongReprocann = hasReprocannBrand && hasReprocannCredFields && !hasConstanciaHeader;
+    const strongConsent = hasConsentHeader || (hasConsentBody && !hasReprocannHeader);
+    const strongConstancia = hasConstanciaHeader || (hasConstanciaBody && !hasReprocannHeader && !hasConsentHeader);
+
+    if (strongReprocann && hasConsentHeader) {
+        // Conflicto real en encabezado: dejar pendiente de revisión manual
+        docType = 'desconocido';
+        warnings.push('Conflicto de clasificación documental: el encabezado contiene marcadores de REPROCANN y de Consentimiento/DDJJ. Requiere confirmación manual.');
+    } else if (strongReprocann) {
+        docType = 'reprocann';
+    } else if (strongConsent) {
         docType = 'consentimiento';
-    } else if (textLower.includes('constancia') || textLower.includes('tramite en curso') || textLower.includes('trámite en curso') || fnLower.includes('constancia')) {
+    } else if (strongConstancia) {
         docType = 'constancia_tramite';
-    } else if (textLower.includes('registro nacional de las personas') || textLower.includes('renaper') || textLower.includes('documento nacional de identidad') || fnLower.includes('dni')) {
+    } else if (hasDniMarkers) {
         docType = 'dni';
-    } else if (textLower.includes('receta') || textLower.includes('prescripcion') || textLower.includes('prescripción') || textLower.includes('indicacion medica') || textLower.includes('indicación médica') || fnLower.includes('receta')) {
+    } else if (hasRecetaMarkers) {
         docType = 'receta';
-    } else if (textLower.includes('reprocann') || textLower.includes('programa de cannabis') || textLower.includes('credencial') || textLower.includes('carnet') || fnLower.includes('reprocann') || fnLower.includes('credencial')) {
+    } else if (hasReprocannBrand) {
         docType = 'reprocann';
     }
 
     // 2. Detección de credencial o documento basado en imagen rasterizada
     const isCredentialKeyword = textLower.includes('credencial') || 
                                 textLower.includes('carnet') || 
-                                textLower.includes('certificado de inscripci') || 
-                                fnLower.includes('credencial') || 
-                                fnLower.includes('carnet');
+                                textLower.includes('certificado de inscripci');
     const isSparseText = cleanText.length < 250;
     const isLikelyImageCredential = (isCredentialKeyword && isSparseText) || (docType === 'reprocann' && cleanText.length < 160);
 
@@ -623,62 +683,65 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
         warnings.push('Credencial REPROCANN con imagen rasterizada incrustada. El archivo carece de capa de texto digital legible para los datos principales del carnet; requiere verificación visual o procesamiento por visión multimodal en Agent Core. No se sobrescribieron datos previos.');
     }
 
-    // 3. Extracción de Trámite REPROCANN
+    // 3. Extracción de Trámite REPROCANN (exige al menos un dígito para evitar falsos positivos con palabras)
     let numeroTramite: string | undefined;
     const tramiteRegexes = [
-        /(?:tr[aá\W]?mite|n[uú\W]?mero de tr[aá\W]?mite|nro\s*tr[aá\W]?mite|c[oó\W]?digo|n[°º\W]?\s*de\s*solicitud|solicitud|expediente)[\s:\.#]*([A-Z0-9\-_]{4,25})/i,
-        /TR-[\w\-]{4,25}/i
+        /(?:n[°ºo\.]?\s*de\s*tr[aá\W]?mite|nro\.?\s*(?:de\s*)?tr[aá\W]?mite|n[uú\W]?mero\s+de\s+tr[aá\W]?mite|tr[aá\W]?mite\s*n[°ºo\.]?|c[oó\W]?digo\s+de\s+tr[aá\W]?mite|n[°º\W]?\s*de\s*solicitud|expediente)[\s:\.#]*([A-Z0-9\-_]{4,25})/gi,
+        /\b(TR-[A-Z0-9\-]{4,25})\b/gi
     ];
     for (const r of tramiteRegexes) {
-        const m = cleanText.match(r);
-        if (m) {
+        for (const m of cleanText.matchAll(r)) {
             const candidate = (m[1] || m[0]).trim();
             const upper = candidate.toUpperCase();
-            if (!['PENDIENTE', 'RECHAZADO', 'CANCELADO', 'VENCIDO', 'EN_TRAMITE', 'EN TRAMITE', 'PRELIMINAR', 'BORRADOR', 'VIGENTE'].includes(upper)) {
+            if (/\d/.test(candidate) && !['PENDIENTE', 'RECHAZADO', 'CANCELADO', 'VENCIDO', 'EN_TRAMITE', 'EN TRAMITE', 'PRELIMINAR', 'BORRADOR', 'VIGENTE'].includes(upper)) {
                 numeroTramite = candidate;
                 fieldsConf['numeroTramite'] = 0.95;
                 break;
             }
         }
+        if (numeroTramite) break;
     }
 
-    // 4. Extracción de DNI
+    // 4. Extracción de DNI (prioriza etiqueta explícita; evita confundir con N° de trámite)
     let dni: string | undefined;
-    const dniRegexes = [
-        /(?:dni|d\.n\.i\.|documento|identidad)[\s:\.#]*([0-9]{1,2}\.?[0-9]{3}\.?[0-9]{3})/i,
-        /\b([0-9]{7,8})\b/
-    ];
-    for (const r of dniRegexes) {
-        const m = cleanText.match(r);
-        if (m) {
-            const num = normalizeDni(m[1] || m[0]);
-            if (num.length >= 7 && num.length <= 8) {
+    const dniExplicit = cleanText.match(/(?:dni|d\.n\.i\.|documento(?:\s+nacional)?(?:\s+de\s+identidad)?)[\s:\.#\/]*([0-9]{1,2}\.?[0-9]{3}\.?[0-9]{3})/i);
+    if (dniExplicit) {
+        const num = normalizeDni(dniExplicit[1]);
+        if (num.length >= 7 && num.length <= 8) {
+            dni = num;
+            fieldsConf['dni'] = 0.9;
+        }
+    } else if (docType !== 'desconocido') {
+        for (const m of cleanText.matchAll(/\b([0-9]{7,8})\b/g)) {
+            const num = normalizeDni(m[1]);
+            if (num.length >= 7 && num.length <= 8 && (!numeroTramite || !numeroTramite.includes(num))) {
                 dni = num;
-                fieldsConf['dni'] = 0.9;
+                fieldsConf['dni'] = 0.85;
                 break;
             }
         }
     }
 
-    // 5. Extracción de Titular (Nombre y Apellido con soporte para compuestos)
+    // 5. Extracción de Titular (Nombre y Apellido con soporte para compuestos y múltiples líneas)
     let titular: { nombre?: string; apellido?: string } | undefined;
-    const titularLineMatch = cleanText.match(/(?:^|[\r\n])\s*(?:apellido y nombre|nombre y apellido|paciente|titular|socio)[\s:\.#]*([^\r\n]+)/i);
-    if (titularLineMatch) {
+    const compoundParticles = ['de', 'del', 'la', 'las', 'los', 'san', 'santa', 'di', 'da', 'dos', 'van', 'von'];
+    const titularStopWords = new Set(['declara', 'manifiesta', 'autoriza', 'solicita', 'firma', 'presenta', 'recibe']);
+    for (const titularLineMatch of cleanText.matchAll(/(?:^|[\r\n])\s*(?:apellido\s*y\s*nombre|nombre\s*y\s*apellido|paciente|titular|socio)[\s:\.#]*([^\r\n]+)/gi)) {
         const rawVal = titularLineMatch[1].trim();
+        if (!rawVal) continue;
         if (rawVal.includes(',')) {
-            const parts = rawVal.split(',').map(p => p.trim());
-            if (parts[0] && parts[1]) {
-                titular = {
-                    apellido: parts[0],
-                    nombre: parts[1]
-                };
+            const parts = rawVal.split(',').map(p => p.trim()).filter(Boolean);
+            const apWords = (parts[0] || '').split(/\s+/).filter(w => /^[A-ZÁÉÍÓÚÑa-záéíóúñ]+$/.test(w));
+            const nomWords = (parts[1] || '').split(/\s+/).filter(w => /^[A-ZÁÉÍÓÚÑa-záéíóúñ]+$/.test(w));
+            if (apWords.length >= 1 && nomWords.length >= 1) {
+                titular = { apellido: apWords.join(' '), nombre: nomWords.join(' ') };
                 fieldsConf['titular'] = 0.9;
+                break;
             }
         } else {
             const words = rawVal.split(/\s+/).filter(w => /^[A-ZÁÉÍÓÚÑa-záéíóúñ]+$/.test(w));
-            if (words.length >= 2) {
-                const compoundParticles = ['de', 'del', 'la', 'las', 'los', 'san', 'santa', 'di', 'da', 'dos', 'van', 'von'];
-                if (/nombre y apellido/i.test(titularLineMatch[0])) {
+            if (words.length >= 2 && !words.some(w => titularStopWords.has(w.toLowerCase()))) {
+                if (/nombre\s*y\s*apellido/i.test(titularLineMatch[0])) {
                     if (words.length === 2) {
                         titular = { nombre: words[0], apellido: words[1] };
                     } else if (words.length === 3) {
@@ -688,7 +751,6 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
                             titular = { nombre: `${words[0]} ${words[1]}`, apellido: words[2] };
                         }
                     } else {
-                        // 4 palabras: "Juan Manuel Perez Garcia" o "Juan Manuel de la Fuente"
                         const pIdx = words.findIndex((w, i) => i > 0 && compoundParticles.includes(w.toLowerCase()));
                         if (pIdx > 0) {
                             titular = { nombre: words.slice(0, pIdx).join(' '), apellido: words.slice(pIdx).join(' ') };
@@ -697,7 +759,6 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
                         }
                     }
                 } else {
-                    // "Apellido y Nombre"
                     if (words.length === 2) {
                         titular = { apellido: words[0], nombre: words[1] };
                     } else if (words.length === 3) {
@@ -707,10 +768,28 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
                             titular = { apellido: words[0], nombre: `${words[1]} ${words[2]}` };
                         }
                     } else {
-                        titular = { apellido: `${words[0]} ${words[1]}`, nombre: words.slice(2).join(' ') };
+                        const pIdx = words.findIndex((w, i) => i > 0 && i <= 2 && compoundParticles.includes(w.toLowerCase()));
+                        if (pIdx === 1 && words.length >= 4) {
+                            titular = { apellido: words.slice(0, 3).join(' '), nombre: words.slice(3).join(' ') };
+                        } else {
+                            titular = { apellido: `${words[0]} ${words[1]}`, nombre: words.slice(2).join(' ') };
+                        }
                     }
                 }
                 fieldsConf['titular'] = 0.85;
+                break;
+            }
+        }
+    }
+    if (!titular) {
+        const apLine = cleanText.match(/(?:^|[\r\n])\s*apellido(?:\(s\))?[\s:\.#]*([A-ZÁÉÍÓÚÑa-záéíóúñ ]{2,45})/i);
+        const nomLine = cleanText.match(/(?:^|[\r\n])\s*nombre(?:\(s\))?[\s:\.#]*([A-ZÁÉÍÓÚÑa-záéíóúñ ]{2,45})/i);
+        if (apLine && nomLine) {
+            const ap = apLine[1].trim();
+            const nom = nomLine[1].trim();
+            if (ap && nom && !titularStopWords.has(ap.toLowerCase()) && !titularStopWords.has(nom.toLowerCase())) {
+                titular = { apellido: ap, nombre: nom };
+                fieldsConf['titular'] = 0.88;
             }
         }
     }
@@ -732,39 +811,64 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
         warnings.push('Se detectó firma digital en el documento. Por normativa de seguridad, su marca temporal no se asume como fecha de emisión ni vencimiento REPROCANN.');
     }
 
-    // Fecha de Emisión (REGLA UX-03D.2: Solo documentos oficiales REPROCANN pueden definir fecha de emisión/alta)
+    // Fecha de Emisión (REGLA UX-03D.2: Solo documentos oficiales REPROCANN pueden definir fecha de emisión/alta; no confundir con solicitud/firma/nacimiento)
     let fechaEmision: string | undefined;
     if (docType === 'reprocann') {
-        const emisionMatch = cleanText.match(/(?:emisi[oó]n|alta|otorgado|fecha de emisi[oó]n|solicitado el)[\s:\.#]*(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}|\d{4}-\d{2}-\d{2})/i);
-        if (emisionMatch) {
-            const norm = normalizeCalendarDate(emisionMatch[1]);
-            if (norm) {
+        for (const emMatch of cleanText.matchAll(/(?:fecha\s+de\s+emisi[oó]n|emisi[oó]n|fecha\s+de\s+alta|alta|otorgado(?:\s+el)?|inicio\s+de\s+vigencia|v[aá]lido\s+desde|vigencia\s+desde)[\s:\.#]*(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}|\d{4}-\d{2}-\d{2})/gi)) {
+            const norm = normalizeCalendarDate(emMatch[1]);
+            if (norm && norm !== fechaNacimiento) {
                 fechaEmision = norm;
                 fieldsConf['fechaEmision'] = 0.9;
+                break;
             }
         }
     }
 
-    // Fecha de Vencimiento
-    // En consentimientos informados no hay vencimiento oficial de credencial: no asignar.
+    // Fecha de Vencimiento (solo REPROCANN/constancia/receta; nunca consentimiento ni DNI)
     let fechaVencimiento: string | undefined;
-    if (docType !== 'consentimiento') {
-        const vencimientoMatch = cleanText.match(/(?:vencimiento|v[aá\W]?lido hasta|vigencia hasta|vence el|vence)[\s:\.#]*(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}|\d{4}-\d{2}-\d{2})/i);
-        if (vencimientoMatch) {
-            const norm = normalizeCalendarDate(vencimientoMatch[1]);
-            if (norm) {
+    if (docType !== 'consentimiento' && docType !== 'dni') {
+        for (const vencMatch of cleanText.matchAll(/(?:fecha\s+de\s+vencimiento|vencimiento|v[aá\W]?lido\s+hasta|vigencia\s+hasta|vence(?:\s+el)?)[\s:\.#]*(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}|\d{4}-\d{2}-\d{2})/gi)) {
+            const lineCtx = vencMatch[0].toLowerCase();
+            if (lineCtx.includes('dni') || lineCtx.includes('documento')) continue;
+            const norm = normalizeCalendarDate(vencMatch[1]);
+            if (norm && norm !== fechaNacimiento) {
                 fechaVencimiento = norm;
                 fieldsConf['fechaVencimiento'] = 0.9;
+                break;
             }
         }
     }
 
-    // 8. Extracción de Médico y Matrícula (Regla UX-03D.1 / UX-04: Sanitización clínica estricta)
-    let medico: { nombre?: string; matricula?: string } | undefined;
-    const medicoMatch = cleanText.match(/(?:profesional\s*m[eé]dico\s*tratante|profesional\s*m[eé]dico|m[eé]dico\s*tratante|m[eé]dico\s*interviniente|m[eé]dico|profesional|dr\.|dra\.)[\s:\.#]*([A-ZÁÉÍÓÚÑa-záéíóúñ\.\-\'\s]{3,55}?)(?=\s*matr|\s*m\.n|\s*m\.p|\s*firma|\s*diagn|\s*,|\r|\n|$)/i);
-    const matriculaMatch = cleanText.match(/(?:matr[ií]cula(?:\s+(?:nacional|provincial))?(?:\s+n[ºo°]\.?)?|m\.n\.|m\.p\.|mp|mn)[\s:\.#\-]*((?:(?:MN|MP|M\.N\.|M\.P\.)\s*)?[0-9][0-9\.\-]{2,14})/i);
+    // Tipo de Autorización explícito (nunca inferir 'ong' por defecto si no figura en el documento)
+    let tipoAutorizacion: string | undefined;
+    if (docType === 'reprocann') {
+        const autMatch = cleanText.match(/(?:tipo\s+de\s+autorizaci[oó]n|modalidad|vinculaci[oó]n)[\s:\.#]*([^\r\n]{2,60})/i);
+        if (autMatch) {
+            const v = autMatch[1].toLowerCase();
+            if (v.includes('autocultivo')) {
+                tipoAutorizacion = 'autocultivo';
+            } else if (v.includes('solidario')) {
+                tipoAutorizacion = 'cultivador_solidario';
+            } else if (v.includes('ong') || v.includes('asociaci') || v.includes('aciacam')) {
+                tipoAutorizacion = 'ong';
+            }
+            if (tipoAutorizacion) fieldsConf['tipoAutorizacion'] = 0.88;
+        }
+    }
 
-    const sanitizedDocName = sanitizeLocalDoctorName(medicoMatch ? medicoMatch[1] : undefined);
+    // 8. Extracción de Médico y Matrícula (iterando coincidencias para saltar prosa introductoria)
+    let medico: { nombre?: string; matricula?: string } | undefined;
+    let sawRawMedicoLabel = false;
+    let sanitizedDocName: string | undefined;
+    for (const m of cleanText.matchAll(/(?:profesional\s*m[eé]dico\s*tratante|profesional\s*m[eé]dico|m[eé]dico\s*tratante|m[eé]dico\s*interviniente|m[eé]dico|profesional|dr\.|dra\.)[\s:\.#]*([A-ZÁÉÍÓÚÑa-záéíóúñ\.\-\'\s]{3,55}?)(?=\s*matr|\s*m\.n|\s*m\.p|\s*firma|\s*diagn|\s*,|\r|\n|$)/gi)) {
+        sawRawMedicoLabel = true;
+        const candidate = sanitizeLocalDoctorName(m[1]);
+        if (candidate) {
+            sanitizedDocName = candidate;
+            break;
+        }
+    }
+    const matriculaMatch = cleanText.match(/(?:matr[ií]cula(?:\s+(?:nacional|provincial))?(?:\s+n[ºo°]\.?)?|m\.n\.|m\.p\.|mp|mn)[\s:\.#\-]*((?:(?:MN|MP|M\.N\.|M\.P\.)\s*)?[0-9][0-9\.\-]{2,14})/i);
     const sanitizedMatricula = sanitizeLocalMatricula(matriculaMatch ? matriculaMatch[1] : undefined, matriculaMatch ? matriculaMatch[0] : undefined);
 
     if (sanitizedDocName || sanitizedMatricula) {
@@ -776,19 +880,23 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
         if (sanitizedMatricula) fieldsConf['medicoMatricula'] = 0.9;
     }
 
-    if (medicoMatch && !sanitizedDocName) {
+    if (sawRawMedicoLabel && !sanitizedDocName) {
         warnings.push('Nombre de profesional médico no concluyente en capa de texto. Se requiere validación manual o visión multimodal.');
     }
 
-    // 9. Extracción de Diagnóstico o Indicación Clínica (Regla UX-03D.1: Cero inferencias vagas)
+    // 9. Extracción de Diagnóstico o Indicación Clínica (iterando coincidencias para saltar prosa legal)
     let diagnostico: string | undefined;
-    const diagMatch = cleanText.match(/(?:diagn.*?stico|patolog.*?a|indicaci.*?n cl.*?nica|cuadro)[\s:\.#]*([^\r\n]{3,80}?)(?=\s*plan|\s*tratamiento|\s*m.*?dico|\s*firma|\r|\n|$)/i);
-    const sanitizedDiag = sanitizeLocalDiagnosis(diagMatch ? diagMatch[1] : undefined);
-
-    if (sanitizedDiag) {
-        diagnostico = sanitizedDiag;
-        fieldsConf['diagnostico'] = 0.8;
-    } else if (diagMatch) {
+    let sawRawDiagLabel = false;
+    for (const dm of cleanText.matchAll(/(?:diagn.*?stico|patolog.*?a|indicaci.*?n cl.*?nica|cuadro)[\s:\.#]*([^\r\n]{3,80}?)(?=\s*plan|\s*tratamiento|\s*m.*?dico|\s*firma|\r|\n|$)/gi)) {
+        sawRawDiagLabel = true;
+        const candidate = sanitizeLocalDiagnosis(dm[1]);
+        if (candidate) {
+            diagnostico = candidate;
+            fieldsConf['diagnostico'] = 0.8;
+            break;
+        }
+    }
+    if (sawRawDiagLabel && !diagnostico) {
         warnings.push('Diagnóstico no inferido automáticamente desde capa de texto para preservar integridad clínica. Pendiente de revisión.');
     }
 
@@ -834,6 +942,7 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
     addLocalTrace('numeroTramite', numeroTramite, fieldsConf['numeroTramite'] || 0.95, false);
     addLocalTrace('fechaEmision', fechaEmision, fieldsConf['fechaEmision'] || 0.9, false);
     addLocalTrace('fechaVencimiento', fechaVencimiento, fieldsConf['fechaVencimiento'] || 0.9, false);
+    addLocalTrace('tipoAutorizacion', tipoAutorizacion, fieldsConf['tipoAutorizacion'] || 0.88, false);
     addLocalTrace('medicoNombre', medico?.nombre, fieldsConf['medicoNombre'] || 0.85, false);
     addLocalTrace('medicoMatricula', medico?.matricula, fieldsConf['medicoMatricula'] || 0.9, false);
     addLocalTrace('diagnosticoPrincipal', diagnostico, fieldsConf['diagnostico'] || 0.5, true, ['Pendiente de validación médica']);
@@ -848,7 +957,7 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
         fechaNacimiento,
         fechaEmision,
         fechaVencimiento,
-        tipoAutorizacion: docType === 'reprocann' ? 'ong' : undefined,
+        tipoAutorizacion,
         medico,
         diagnostico,
         confidence: {
