@@ -781,6 +781,7 @@ export default function OrderDetailsPage() {
                     <PaymentRegistrationModal
                         isOpen={showPaymentModal}
                         orderId={order.id}
+                        socioId={order.socioId}
                         targetStatus={pendingStatus === 'retirado' ? 'retirado' : 'entregado'}
                         onRegularized={() => {
                             setShowPaymentModal(false);

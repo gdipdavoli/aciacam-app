@@ -2,6 +2,7 @@ import { Producto, Pedido, OrderType, OrderItem, Socio, Pago, ProductoWithStockI
 import { selectPreferredCierre } from '@/app/lib/cierres/constancia-print';
 import { supabase } from './supabaseClient';
 import { calculateCartSummary, getUnitAporte, isOilProduct } from '@/app/lib/order-pricing';
+import { parseMonthlyLimitExceededMessage } from '@/app/lib/monthly-dispensation';
 import * as DocService from './documentacionService';
 import { fetchLinkedProfile } from './linkedProfile';
 import {
@@ -912,22 +913,11 @@ export const StoreService = {
                 throw createOrderStateConflictError(translateOrderStateError(error.message, freshRow?.estado));
             }
             if (/MONTHLY_LIMIT_EXCEEDED/i.test(error.message || '')) {
-                const m = String(error.message).match(/(\d+(?:\.\d+)?)g\s+dispensados\s+\+\s+(\d+(?:\.\d+)?)g\s+pedido\s*=\s*(\d+(?:\.\d+)?)g\s*>\s*(\d+(?:\.\d+)?)g/i);
                 const errObj: any = new Error(error.message);
                 errObj.code = 'MONTHLY_LIMIT_EXCEEDED';
-                if (m) {
-                    const disp = Number(m[1]);
-                    const ord = Number(m[2]);
-                    const proj = Number(m[3]);
-                    const lim = Number(m[4]);
-                    errObj.limitDetails = {
-                        effectiveLimitGrams: lim,
-                        dispensedGrams: disp,
-                        orderFlowerGrams: ord,
-                        projectedDispensedGrams: proj,
-                        excessGrams: Number(Math.max(0, proj - lim).toFixed(2)),
-                        availableGrams: Number(Math.max(0, lim - disp).toFixed(2)),
-                    };
+                const parsed = parseMonthlyLimitExceededMessage(error.message);
+                if (parsed) {
+                    errObj.limitDetails = parsed;
                 }
                 throw errObj;
             }
@@ -936,6 +926,15 @@ export const StoreService = {
 
         if (data && data.success === false) {
             pendingPaymentCommands.delete(attemptKey);
+            if (/MONTHLY_LIMIT_EXCEEDED/i.test(data.error || '')) {
+                const errObj: any = new Error(data.error);
+                errObj.code = 'MONTHLY_LIMIT_EXCEEDED';
+                const parsed = parseMonthlyLimitExceededMessage(data.error);
+                if (parsed) {
+                    errObj.limitDetails = parsed;
+                }
+                throw errObj;
+            }
             throw new Error(data.error || "Error al procesar el pago.");
         }
 

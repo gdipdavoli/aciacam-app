@@ -1360,6 +1360,7 @@ export default function AdminOrdersPage() {
                 <PaymentRegistrationModal
                     isOpen={showPaymentModal}
                     orderId={paymentModalOrder.id}
+                    socioId={paymentModalOrder.socioId}
                     targetStatus={paymentModalTargetStatus === 'retirado' ? 'retirado' : 'entregado'}
                     onRegularized={async () => {
                         setShowPaymentModal(false);

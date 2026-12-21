@@ -372,3 +372,49 @@ export function computeMonthlyDispensationSummary(params: {
         missingEffectiveDateDeliveredCount,
     };
 }
+
+export interface ParsedMonthlyLimitExceededDetails {
+    effectiveLimitGrams: number;
+    dispensedGrams: number;
+    orderFlowerGrams: number;
+    projectedDispensedGrams: number;
+    excessGrams: number;
+    availableGrams: number;
+}
+
+/**
+ * Parsea el detalle numérico del error MONTHLY_LIMIT_EXCEEDED emitido por PostgreSQL
+ * (soporta tanto `> 40` como `> 40g` y valores decimales).
+ */
+export function parseMonthlyLimitExceededMessage(
+    message: string | null | undefined
+): ParsedMonthlyLimitExceededDetails | null {
+    if (!message || !/MONTHLY_LIMIT_EXCEEDED/i.test(message)) return null;
+    const match = String(message).match(
+        /(\d+(?:\.\d+)?)g?\s+dispensados\s+\+\s+(\d+(?:\.\d+)?)g?\s+pedido\s*=\s*(\d+(?:\.\d+)?)g?\s*>\s*(\d+(?:\.\d+)?)g?/i
+    );
+    if (!match) return null;
+
+    const dispensedGrams = Number(match[1]);
+    const orderFlowerGrams = Number(match[2]);
+    const projectedDispensedGrams = Number(match[3]);
+    const effectiveLimitGrams = Number(match[4]);
+
+    if (
+        !Number.isFinite(dispensedGrams) ||
+        !Number.isFinite(orderFlowerGrams) ||
+        !Number.isFinite(projectedDispensedGrams) ||
+        !Number.isFinite(effectiveLimitGrams)
+    ) {
+        return null;
+    }
+
+    return {
+        effectiveLimitGrams,
+        dispensedGrams,
+        orderFlowerGrams,
+        projectedDispensedGrams,
+        excessGrams: Number(Math.max(0, projectedDispensedGrams - effectiveLimitGrams).toFixed(2)),
+        availableGrams: Number(Math.max(0, effectiveLimitGrams - dispensedGrams).toFixed(2)),
+    };
+}

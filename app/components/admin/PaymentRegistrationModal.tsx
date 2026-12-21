@@ -4,6 +4,7 @@ import { useAuth } from '@/context/AuthContext';
 import { OrderItem, OrderStatus, OrderType, Producto, PagoConcepto } from '@/types';
 import { isOilProduct, resolveOrderTotal } from '@/app/lib/order-pricing';
 import { isOrderStateConflictError } from '@/app/lib/order-state-errors';
+import { parseMonthlyLimitExceededMessage } from '@/app/lib/monthly-dispensation';
 import { X, Plus, Trash2, ShieldAlert, Loader2, Landmark, CreditCard, Coins, Gift, AlertTriangle, CheckCircle2 } from 'lucide-react';
 
 interface LimitExceededDetails {
@@ -36,6 +37,7 @@ interface PaymentRegistrationModalProps {
     onOrderStateConflict?: () => Promise<void> | void;
     onRegularized?: () => Promise<void> | void;
     orderId?: string;
+    socioId?: string;
     targetStatus?: 'entregado' | 'retirado';
     orderItems: OrderItem[];
     socioName: string;
@@ -78,6 +80,7 @@ export default function PaymentRegistrationModal({
     onConfirm,
     onRegularized,
     orderId,
+    socioId,
     targetStatus,
     orderItems,
     socioName,
@@ -92,6 +95,7 @@ export default function PaymentRegistrationModal({
     const [submitting, setSubmitting] = useState(false);
     const attemptCommandIdsRef = useRef<Map<string, string>>(new Map());
     const [limitExceeded, setLimitExceeded] = useState<LimitExceededDetails | null>(null);
+    const [limitDetailsError, setLimitDetailsError] = useState<string | null>(null);
     const [showRegularizeForm, setShowRegularizeForm] = useState(false);
     const [regConfirmed, setRegConfirmed] = useState(false);
     const [regDate, setRegDate] = useState('');
@@ -167,6 +171,15 @@ export default function PaymentRegistrationModal({
             attemptCommandIdsRef.current.clear();
             setPaymentMode('aporte');
             setBonificadoReason('');
+            setLimitExceeded(null);
+            setLimitDetailsError(null);
+            setShowRegularizeForm(false);
+            setRegConfirmed(false);
+            setRegReason('');
+            setRegEvidence('');
+            setRegError(null);
+            setRegDupWarnings([]);
+            setRegDupReviewed(false);
         }
     }, [isOpen]);
 
@@ -274,14 +287,48 @@ export default function PaymentRegistrationModal({
         } catch (error: any) {
             console.error("Error in PaymentRegistrationModal confirm:", error);
             if (error?.code === 'MONTHLY_LIMIT_EXCEEDED' || /MONTHLY_LIMIT_EXCEEDED/i.test(error?.message || '')) {
-                const det: LimitExceededDetails = error?.limitDetails || {
-                    effectiveLimitGrams: 40,
-                    dispensedGrams: 0,
-                    orderFlowerGrams: totalFlowersGrams,
-                    projectedDispensedGrams: totalFlowersGrams,
-                    excessGrams: 0,
-                    availableGrams: 0,
-                };
+                let det: LimitExceededDetails | null =
+                    error?.limitDetails || parseMonthlyLimitExceededMessage(error?.message);
+
+                if (!det && socioId) {
+                    try {
+                        const headers: Record<string, string> = {};
+                        if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
+                        const res = await fetch(`/api/socios/${socioId}/monthly-dispensation`, {
+                            headers,
+                            credentials: 'include',
+                        });
+                        const summary = await res.json().catch(() => null);
+                        if (!res.ok || !summary || typeof summary.limitGrams !== 'number' || typeof summary.dispensedGrams !== 'number') {
+                            throw new Error(summary?.error || `Error ${res.status} al consultar el consumo mensual.`);
+                        }
+                        const effectiveLimitGrams = Number(summary.limitGrams);
+                        const dispensedGrams = Number(summary.dispensedGrams);
+                        const orderFlowerGrams = Number(totalFlowersGrams.toFixed(2));
+                        const projectedDispensedGrams = Number((dispensedGrams + orderFlowerGrams).toFixed(2));
+                        det = {
+                            effectiveLimitGrams,
+                            dispensedGrams,
+                            orderFlowerGrams,
+                            projectedDispensedGrams,
+                            excessGrams: Number(Math.max(0, projectedDispensedGrams - effectiveLimitGrams).toFixed(2)),
+                            availableGrams: Number(Math.max(0, effectiveLimitGrams - dispensedGrams).toFixed(2)),
+                            monthLabel: summary.monthLabel,
+                        };
+                    } catch (fetchErr: any) {
+                        setLimitDetailsError(
+                            fetchErr?.message || 'No se pudo obtener el detalle real del consumo mensual del socio.'
+                        );
+                    }
+                } else if (!det) {
+                    setLimitDetailsError(
+                        'No se pudo obtener el detalle real del consumo mensual del socio. Recargá el pedido o verificá tu sesión.'
+                    );
+                }
+
+                if (det) {
+                    setLimitDetailsError(null);
+                }
                 setLimitExceeded(det);
                 setRegPaymentsPayload(
                     paymentMode === 'aporte'
@@ -397,7 +444,7 @@ export default function PaymentRegistrationModal({
 
                 {/* Content */}
                 <div className="p-6 overflow-y-auto space-y-6 flex-1">
-                    {limitExceeded && (
+                    {(limitExceeded || limitDetailsError) && (
                         <div className="bg-amber-50 dark:bg-amber-950/25 border border-amber-300 dark:border-amber-800 p-4 rounded-xl space-y-4">
                             <div className="flex gap-3 items-start">
                                 <AlertTriangle className="shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" size={22} />
@@ -411,32 +458,50 @@ export default function PaymentRegistrationModal({
                                 </div>
                             </div>
 
-                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 bg-background/80 p-3 rounded-lg border border-amber-200 dark:border-amber-900/60 text-xs">
-                                <div>
-                                    <div className="text-[11px] text-muted-foreground">Límite efectivo</div>
-                                    <div className="font-bold text-foreground">{limitExceeded.effectiveLimitGrams} g</div>
+                            {limitExceeded ? (
+                                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 bg-background/80 p-3 rounded-lg border border-amber-200 dark:border-amber-900/60 text-xs">
+                                    <div>
+                                        <div className="text-[11px] text-muted-foreground">Límite efectivo</div>
+                                        <div className="font-bold text-foreground">{limitExceeded.effectiveLimitGrams} g</div>
+                                    </div>
+                                    <div>
+                                        <div className="text-[11px] text-muted-foreground">Dispensado en el mes</div>
+                                        <div className="font-bold text-foreground">{limitExceeded.dispensedGrams} g</div>
+                                    </div>
+                                    <div>
+                                        <div className="text-[11px] text-muted-foreground">Cantidad del pedido</div>
+                                        <div className="font-bold text-foreground">{limitExceeded.orderFlowerGrams} g</div>
+                                    </div>
+                                    <div>
+                                        <div className="text-[11px] text-muted-foreground">Total resultante</div>
+                                        <div className="font-bold text-amber-700 dark:text-amber-300">{limitExceeded.projectedDispensedGrams} g</div>
+                                    </div>
+                                    <div>
+                                        <div className="text-[11px] text-muted-foreground">Exceso sobre límite</div>
+                                        <div className="font-bold text-red-600 dark:text-red-400">+{limitExceeded.excessGrams} g</div>
+                                    </div>
+                                    <div>
+                                        <div className="text-[11px] text-muted-foreground">Saldo disponible</div>
+                                        <div className="font-bold text-foreground">{limitExceeded.availableGrams} g</div>
+                                    </div>
                                 </div>
-                                <div>
-                                    <div className="text-[11px] text-muted-foreground">Dispensado en el mes</div>
-                                    <div className="font-bold text-foreground">{limitExceeded.dispensedGrams} g</div>
+                            ) : (
+                                <div className="bg-red-50 dark:bg-red-950/30 border border-red-300 dark:border-red-800 p-3 rounded-lg text-xs text-red-800 dark:text-red-200 font-medium">
+                                    {limitDetailsError}
                                 </div>
-                                <div>
-                                    <div className="text-[11px] text-muted-foreground">Cantidad del pedido</div>
-                                    <div className="font-bold text-foreground">{limitExceeded.orderFlowerGrams} g</div>
+                            )}
+
+                            {!isAdmin && (
+                                <div className="text-xs text-amber-900 dark:text-amber-200 bg-background/70 border border-amber-200 dark:border-amber-900/60 p-2.5 rounded-lg">
+                                    Solo un administrador activo puede registrar la regularización de una entrega física ya realizada.
                                 </div>
-                                <div>
-                                    <div className="text-[11px] text-muted-foreground">Total resultante</div>
-                                    <div className="font-bold text-amber-700 dark:text-amber-300">{limitExceeded.projectedDispensedGrams} g</div>
+                            )}
+
+                            {isAdmin && !orderId && (
+                                <div className="text-xs text-amber-900 dark:text-amber-200 bg-background/70 border border-amber-200 dark:border-amber-900/60 p-2.5 rounded-lg">
+                                    El pedido aún no tiene identificador asignado para regularizar. Guardalo como pendiente y regularizalo desde el panel de pedidos.
                                 </div>
-                                <div>
-                                    <div className="text-[11px] text-muted-foreground">Exceso sobre límite</div>
-                                    <div className="font-bold text-red-600 dark:text-red-400">+{limitExceeded.excessGrams} g</div>
-                                </div>
-                                <div>
-                                    <div className="text-[11px] text-muted-foreground">Saldo disponible</div>
-                                    <div className="font-bold text-foreground">{limitExceeded.availableGrams} g</div>
-                                </div>
-                            </div>
+                            )}
 
                             {isAdmin && orderId && (
                                 <div className="pt-1 space-y-3">

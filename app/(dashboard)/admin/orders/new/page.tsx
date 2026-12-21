@@ -355,6 +355,12 @@ function NewDispenseForm() {
         } catch (err: any) {
             const msg = err?.message || 'No se pudo completar la dispensa directa.';
             setErrorMessage(msg);
+            if (err && typeof err === 'object') {
+                const preserved: any = new Error(msg);
+                if (err.code) preserved.code = err.code;
+                if (err.limitDetails) preserved.limitDetails = err.limitDetails;
+                throw preserved;
+            }
             throw new Error(msg);
         }
     };
@@ -853,6 +859,14 @@ function NewDispenseForm() {
 
                     <PaymentRegistrationModal
                         isOpen={showPaymentModal}
+                        orderId={pendingOrder?.id}
+                        socioId={selectedSocio?.id}
+                        targetStatus={orderType === 'delivery' ? 'entregado' : 'retirado'}
+                        onRegularized={() => {
+                            resetTransactionRefs();
+                            setShowPaymentModal(false);
+                            router.push('/admin');
+                        }}
                         onClose={() => setShowPaymentModal(false)}
                         onConfirm={handleFinalizePayment}
                         orderItems={buildOrderItems()}

@@ -852,7 +852,18 @@ export default function PickingPage() {
                 <PaymentRegistrationModal
                     isOpen={showPaymentModal}
                     orderId={paymentModalOrder.id}
+                    socioId={paymentModalOrder.socioId}
                     targetStatus={paymentModalOrder.tipoPedido === 'retiro_sede' ? 'retirado' : 'entregado'}
+                    orderSummary={{
+                        estado: paymentModalOrder.estado,
+                        tipoPedido: paymentModalOrder.tipoPedido,
+                        fechaRetiroPreferida: paymentModalOrder.fechaRetiroPreferida,
+                        franjaHoraria: paymentModalOrder.franjaHoraria,
+                        entrega_estimada: paymentModalOrder.entrega_estimada,
+                        direccionEntrega: paymentModalOrder.direccionEntrega,
+                        localidad: paymentModalOrder.localidad,
+                        total: paymentModalOrder.total
+                    }}
                     onRegularized={async () => {
                         setShowPaymentModal(false);
                         setPaymentModalOrder(null);
