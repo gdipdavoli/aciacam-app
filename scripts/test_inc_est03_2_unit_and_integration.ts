@@ -93,7 +93,39 @@ function runUnitTests() {
   assert.equal(parseMonthlyLimitExceededMessage('PAYMENT_ORDER_ALREADY_FINALIZED'), null);
   assert.equal(parseMonthlyLimitExceededMessage('MONTHLY_LIMIT_EXCEEDED: error genérico sin detalle'), null);
 
-  console.log('✓ Unit tests: parseMonthlyLimitExceededMessage (6/6 casos) OK');
+  // 7. Transitory limit message format (e.g. 25g ceiling)
+  const trans = parseMonthlyLimitExceededMessage(
+    'MONTHLY_LIMIT_EXCEEDED: Límite mensual vigente excedido (20g dispensados + 10g pedido = 30g > 25)'
+  );
+  assert.deepEqual(trans, {
+    effectiveLimitGrams: 25,
+    dispensedGrams: 20,
+    orderFlowerGrams: 10,
+    projectedDispensedGrams: 30,
+    excessGrams: 5,
+    availableGrams: 5,
+  });
+
+  // 8. Static regression guards: no silent 0g/40g fallback, error propagation & 4 modal callers complete
+  const modalSrc = fs.readFileSync(path.join(process.cwd(), 'app/components/admin/PaymentRegistrationModal.tsx'), 'utf8');
+  assert.ok(!modalSrc.includes('dispensedGrams: 0'), 'PaymentRegistrationModal no debe tener fallback silencioso dispensedGrams: 0');
+  assert.ok(modalSrc.includes('limitDetailsError'), 'PaymentRegistrationModal debe mostrar error explícito si falla consulta mensual');
+  assert.ok(modalSrc.includes('setLimitExceeded(null)') && modalSrc.includes('setShowRegularizeForm(false)'), 'Modal debe reiniciar estado al cerrar');
+
+  const newPageSrc = fs.readFileSync(path.join(process.cwd(), 'app/(dashboard)/admin/orders/new/page.tsx'), 'utf8');
+  assert.ok(newPageSrc.includes('preserved.code = err.code') && newPageSrc.includes('preserved.limitDetails = err.limitDetails'), 'new/page.tsx debe preservar code y limitDetails');
+  assert.ok(newPageSrc.includes('orderId={pendingOrder?.id}') && newPageSrc.includes('socioId={selectedSocio?.id}'), 'new/page.tsx debe pasar orderId y socioId al modal');
+
+  const adminPageSrc = fs.readFileSync(path.join(process.cwd(), 'app/(dashboard)/admin/page.tsx'), 'utf8');
+  assert.ok(adminPageSrc.includes('socioId={paymentModalOrder.socioId}'), 'admin/page.tsx debe pasar socioId al modal');
+
+  const prepPageSrc = fs.readFileSync(path.join(process.cwd(), 'app/(dashboard)/admin/preparacion/page.tsx'), 'utf8');
+  assert.ok(prepPageSrc.includes('socioId={paymentModalOrder.socioId}') && prepPageSrc.includes('orderSummary={{'), 'preparacion/page.tsx debe pasar socioId y orderSummary al modal');
+
+  const detailPageSrc = fs.readFileSync(path.join(process.cwd(), 'app/(dashboard)/admin/orders/[id]/page.tsx'), 'utf8');
+  assert.ok(detailPageSrc.includes('socioId={order.socioId}'), 'orders/[id]/page.tsx debe pasar socioId al modal');
+
+  console.log('✓ Unit & static regression tests: parseMonthlyLimitExceededMessage + modal callers (8/8 casos) OK');
 }
 
 async function runIntegrationTests() {
