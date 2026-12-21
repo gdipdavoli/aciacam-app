@@ -28,6 +28,7 @@ export interface FieldTraceability {
     sourceReference?: string;
     sourceDocument?: string;
     page?: number;
+    pages?: number[];
     evidenceSnippet?: string;
     reviewStatus?: FieldReviewStatus;
     requiresReview?: boolean;
@@ -51,6 +52,8 @@ export interface UnifiedDocumentExtraction {
     };
     dni?: string;
     fechaNacimiento?: string; // YYYY-MM-DD
+    domicilio?: string;
+    localidad?: string;
     fechaEmision?: string;    // YYYY-MM-DD
     fechaVencimiento?: string;// YYYY-MM-DD
     tipoAutorizacion?: 'autocultivo' | 'solidario' | 'ong' | string;
@@ -97,6 +100,8 @@ export interface ConsolidatedDocumentResult {
         apellido: string;
         dni: string;
         fechaNacimiento: string;
+        direccion: string;
+        localidad: string;
         numeroTramite: string;
         fechaAlta: string;
         fechaVencimiento: string;
@@ -407,7 +412,7 @@ export function sanitizeLocalDoctorName(raw: string | undefined): string | undef
 
     // Palabras/frases de parada narrativas o jurídicas (evita falsos positivos sin bloquear apellidos como "Del Valle")
     const narrativePhraseStopWords = [
-        'de la salud', 'de la asociacion', 'de la asociación', 'actuante', 'tratante',
+        'de la salud', 'de la asociacion', 'de la asociación', 'actuante', 'tratante', 'responsable',
         'conforme', 'según', 'segun', 'declara', 'manifiesta', 'informa', 'informado',
         'paciente', 'asociación', 'asociacion', 'efectos', 'adversos', 'riesgos',
         'beneficios', 'tratamiento', 'marco', 'legal', 'normativa', 'decreto', 'ley',
@@ -465,28 +470,28 @@ export function sanitizeDiagnosis(raw: string | undefined): string | undefined {
         return undefined;
     }
 
-    let trimmed = raw.trim();
+    let trimmed = raw.replace(/\r/g, '').trim();
 
     // 1. Quitar prefijos comunes: Diagnóstico:, Patología:, Dx:, Cuadro:
-    trimmed = trimmed.replace(/^(?:diagn[oó]stico|patolog[ií]a|indicaci[oó]n\s*cl[ií]nica|cuadro(?:\s*cl[ií]nico)?|dx)[\s:\.#\-]*/i, '').trim();
+    trimmed = trimmed.replace(/^(?:diagn[oó]stico(?:\s*m[eé]dico)?|patolog[ií]a|indicaci[oó]n\s*cl[ií]nica|cuadro(?:\s*cl[ií]nico)?|dx)[\s:\.#\-]*/i, '').trim();
 
-    // 2. Recortar antes de secciones clínicas complementarias, evolución o firmas
-    const sectionDelimiter = /(?:\.|\;|\n|\r|\s)\s*(?:antecedentes|tratamiento|evoluci[oó]n|historia(?:\s*cl[ií]nica)?|firma|sello|matr[ií]cula|posolog[ií]a|plan|m[eé]dico\s*actuante|profesional|paciente\s*manifiesta)\b/i;
+    // 2. Recortar antes de secciones clínicas complementarias, evolución o firmas (admite saltos de línea dentro del diagnóstico)
+    const sectionDelimiter = /(?:\.|\;|\n)\s*(?:antecedentes|tratamiento|evoluci[oó]n|historia(?:\s*cl[ií]nica)?|firma|sello|matr[ií]cula|posolog[ií]a|plan|m[eé]dico(?:\s*(?:tratante|actuante|responsable))?|profesional(?:\s*(?:tratante|interviniente|responsable))?|paciente\s*manifiesta|domicilio|direcci[oó]n|localidad|observaciones|sujeto\s+a|documento\s+sint[eé]tico|declaraci[oó]n\s+jurada|consentimiento\s+informado)\b|\s+(?:antecedentes|tratamiento|evoluci[oó]n|firma|sello|matr[ií]cula|posolog[ií]a|plan)\s*:/i;
     const delimMatch = trimmed.match(sectionDelimiter);
     if (delimMatch && delimMatch.index !== undefined && delimMatch.index > 0) {
         trimmed = trimmed.substring(0, delimMatch.index).trim();
     }
 
-    // 3. Limpiar puntuación residual
-    trimmed = trimmed.replace(/[\.\,\;\:\-\s]+$/, '').trim();
+    // 3. Normalizar saltos de línea internos a espacio simple conservando el texto literal
+    trimmed = trimmed.replace(/\s+/g, ' ').replace(/[\.\,\;\:\-\s]+$/, '').trim();
 
     // Descartar fragmentos que comienzan con conjunciones o posesivos aislados (ej. "y su", "de la")
     if (/^(?:y|o|e|u|de|del|la|el|los|las|su|sus|con|sin)\b/i.test(trimmed)) {
         return undefined;
     }
 
-    // Longitud razonable para una patología concisa (admite siglas clínicas como TEA, TOC, ELA)
-    if (trimmed.length > 80 || trimmed.length < 3) return undefined;
+    // Longitud razonable para diagnóstico multi-línea (admite siglas clínicas como TEA, TOC, ELA)
+    if (trimmed.length > 300 || trimmed.length < 3) return undefined;
 
     const lower = trimmed.toLowerCase();
 
@@ -856,11 +861,36 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
         }
     }
 
-    // 8. Extracción de Médico y Matrícula (iterando coincidencias para saltar prosa introductoria)
+    // 6b. Extracción de Domicilio y Localidad (REPROCANN / Consentimiento Bilateral)
+    let domicilio: string | undefined;
+    let localidad: string | undefined;
+    const domicilioStopWords = /\b(?:declara|manifiesta|ley|decreto|consentimiento|informado|reprocann)\b/i;
+    for (const domMatch of cleanText.matchAll(/(?:^|[\r\n])\s*(?:domicilio(?:\s+(?:real|legal|declarado|del\s+paciente))?|direcci[oó]n(?:\s+del\s+paciente)?|residencia)[\s:\.#]*([^\r\n]{4,120})/gi)) {
+        let rawDom = domMatch[1]
+            .replace(/\s+(?:localidad|ciudad|provincia|c\.?p\.?|c[oó]digo\s+postal|tel[eé]fono|cel|email|e-mail|dni|fecha)\b[\s:\.#]*.*$/i, '')
+            .replace(/[\s,;:\-]+$/, '')
+            .trim();
+        if (rawDom.length >= 4 && !domicilioStopWords.test(rawDom) && /[A-Za-zÁÉÍÓÚÑáéíóúñ]/.test(rawDom)) {
+            domicilio = rawDom;
+            fieldsConf['domicilio'] = 0.88;
+            break;
+        }
+    }
+    const locMatch = cleanText.match(/(?:^|[\r\n]|,\s*|\s+)(?:localidad|ciudad)[\s:\.#]*([A-ZÁÉÍÓÚÑa-záéíóúñ0-9\s\.\-]{2,50}?)(?=\s*(?:provincia|c\.?p\.?|c[oó]digo\s+postal|tel[eé]fono|email|dni|\r|\n|$))/i);
+    if (locMatch) {
+        const rawLoc = locMatch[1].replace(/[\s,;:\-]+$/, '').trim();
+        if (rawLoc.length >= 2 && !domicilioStopWords.test(rawLoc)) {
+            localidad = rawLoc;
+            fieldsConf['localidad'] = 0.85;
+        }
+    }
+
+    // 8. Extracción de Médico y Matrícula (ampliada + validación complementaria con matrícula)
     let medico: { nombre?: string; matricula?: string } | undefined;
     let sawRawMedicoLabel = false;
     let sanitizedDocName: string | undefined;
-    for (const m of cleanText.matchAll(/(?:profesional\s*m[eé]dico\s*tratante|profesional\s*m[eé]dico|m[eé]dico\s*tratante|m[eé]dico\s*interviniente|m[eé]dico|profesional|dr\.|dra\.)[\s:\.#]*([A-ZÁÉÍÓÚÑa-záéíóúñ\.\-\'\s]{3,55}?)(?=\s*matr|\s*m\.n|\s*m\.p|\s*firma|\s*diagn|\s*,|\r|\n|$)/gi)) {
+    const medicoLabelPattern = /(?:nombre\s*(?:y\s*apellido\s*)?del\s*profesional(?:\s*m[eé]dico)?|profesional\s*m[eé]dico\s*(?:tratante|responsable|interviniente)?|m[eé]dico\s*(?:tratante|responsable|interviniente)|profesional\s*(?:tratante|interviniente|responsable)|m[eé]dico|profesional|dr\.|dra\.)[\s:\.#]*([A-ZÁÉÍÓÚÑa-záéíóúñ\.\-\' ]{3,65}?)(?=\s*matr|\s*m\.n|\s*m\.p|\s*firma|\s*diagn|\s*domicilio|\s*,|\r|\n|$)/gi;
+    for (const m of cleanText.matchAll(medicoLabelPattern)) {
         sawRawMedicoLabel = true;
         const candidate = sanitizeLocalDoctorName(m[1]);
         if (candidate) {
@@ -876,7 +906,7 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
             nombre: sanitizedDocName,
             matricula: sanitizedMatricula
         };
-        if (sanitizedDocName) fieldsConf['medicoNombre'] = 0.85;
+        if (sanitizedDocName) fieldsConf['medicoNombre'] = sanitizedMatricula ? 0.92 : 0.85;
         if (sanitizedMatricula) fieldsConf['medicoMatricula'] = 0.9;
     }
 
@@ -884,15 +914,50 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
         warnings.push('Nombre de profesional médico no concluyente en capa de texto. Se requiere validación manual o visión multimodal.');
     }
 
-    // 9. Extracción de Diagnóstico o Indicación Clínica (iterando coincidencias para saltar prosa legal)
+    // 9. Extracción de Diagnóstico o Indicación Clínica (soporte multi-línea y entre páginas)
     let diagnostico: string | undefined;
+    let diagPages: number[] = [];
     let sawRawDiagLabel = false;
-    for (const dm of cleanText.matchAll(/(?:diagn.*?stico|patolog.*?a|indicaci.*?n cl.*?nica|cuadro)[\s:\.#]*([^\r\n]{3,80}?)(?=\s*plan|\s*tratamiento|\s*m.*?dico|\s*firma|\r|\n|$)/gi)) {
+    const stripPageBoundaryNoise = (pageText: string, pageIdx: number): string => {
+        const lines = String(pageText || '').replace(/\r/g, '').split('\n');
+        const filtered = lines.filter((line, li) => {
+            const t = line.trim();
+            if (!t) return false;
+            if (/^p[aá]g(?:ina)?\.?\s*\d+(?:\s*(?:de|\/)\s*\d+)?$/i.test(t)) return false;
+            if (pageIdx > 0 && li <= 2 && /^(?:reprocann|ministerio\s+de\s+salud|programa\s+de\s+cannabis)/i.test(t)) return false;
+            return true;
+        });
+        return filtered.join('\n');
+    };
+    const cleanedPages = pages.map((p, idx) => stripPageBoundaryNoise(p, idx));
+    const pageTaggedLines: Array<{ page: number; text: string }> = [];
+    cleanedPages.forEach((cp, idx) => {
+        for (const l of cp.split('\n')) {
+            if (l.trim()) pageTaggedLines.push({ page: idx + 1, text: l.trim() });
+        }
+    });
+    const diagSearchText = pageTaggedLines.map(x => x.text).join('\n');
+    const diagBoundaryLookahead = /(?=\n\s*(?:antecedentes|tratamiento|evoluci[oó]n|historia(?:\s*cl[ií]nica)?|firma|sello|matr[ií]cula|m\.n\.|m\.p\.|posolog[ií]a|plan|m[eé]dico|profesional|paciente|titular|dni|domicilio|direcci[oó]n|localidad|fecha|n[°ºo\.]?\s*(?:de\s*)?tr[aá]mite|observaciones|sujeto\s+a|documento\s+sint[eé]tico|declaraci[oó]n\s+jurada|consentimiento\s+informado)\b|$)/i;
+    const diagRegex = new RegExp(`(?:^|\\n)\\s*(?:diagn[oó]stico(?:\\s*m[eé]dico)?|patolog[ií]a|indicaci[oó]n\\s*cl[ií]nica|cuadro(?:\\s*cl[ií]nico)?)\\s*[:\\.#\\-]*\\s*([\\s\\S]{3,320}?)${diagBoundaryLookahead.source}`, 'gi');
+
+    for (const dm of diagSearchText.matchAll(diagRegex)) {
         sawRawDiagLabel = true;
-        const candidate = sanitizeLocalDiagnosis(dm[1]);
+        const rawBlock = dm[1];
+        const candidate = sanitizeLocalDiagnosis(rawBlock);
         if (candidate) {
             diagnostico = candidate;
-            fieldsConf['diagnostico'] = 0.8;
+            fieldsConf['diagnostico'] = 0.85;
+            // Determinar páginas de procedencia de cada línea incluida en el bloque
+            const blockLines = rawBlock.split('\n').map(s => s.trim()).filter(Boolean);
+            const matchedPages = new Set<number>();
+            for (const bl of blockLines) {
+                for (let pi = 0; pi < pages.length; pi++) {
+                    if ((pages[pi] || '').includes(bl)) {
+                        matchedPages.add(pi + 1);
+                    }
+                }
+            }
+            diagPages = Array.from(matchedPages).sort((a, b) => a - b);
             break;
         }
     }
@@ -939,13 +1004,35 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
     addLocalTrace('apellido', titular?.apellido, fieldsConf['titular'] || 0.85, false);
     addLocalTrace('dni', dni, fieldsConf['dni'] || 0.9, false);
     addLocalTrace('fechaNacimiento', fechaNacimiento, fieldsConf['fechaNacimiento'] || 0.9, false);
+    addLocalTrace('direccion', domicilio, fieldsConf['domicilio'] || 0.88, false);
+    addLocalTrace('localidad', localidad, fieldsConf['localidad'] || 0.85, false);
     addLocalTrace('numeroTramite', numeroTramite, fieldsConf['numeroTramite'] || 0.95, false);
     addLocalTrace('fechaEmision', fechaEmision, fieldsConf['fechaEmision'] || 0.9, false);
     addLocalTrace('fechaVencimiento', fechaVencimiento, fieldsConf['fechaVencimiento'] || 0.9, false);
     addLocalTrace('tipoAutorizacion', tipoAutorizacion, fieldsConf['tipoAutorizacion'] || 0.88, false);
     addLocalTrace('medicoNombre', medico?.nombre, fieldsConf['medicoNombre'] || 0.85, false);
     addLocalTrace('medicoMatricula', medico?.matricula, fieldsConf['medicoMatricula'] || 0.9, false);
-    addLocalTrace('diagnosticoPrincipal', diagnostico, fieldsConf['diagnostico'] || 0.5, true, ['Pendiente de validación médica']);
+    if (diagnostico) {
+        const firstPage = diagPages[0] || findFieldPageAndEvidence(pages, diagnostico).page || 1;
+        const pageRef = diagPages.length > 1
+            ? `Capa texto PDF (Págs. ${diagPages[0]}-${diagPages[diagPages.length - 1]})`
+            : `Capa texto PDF (Pág. ${firstPage})`;
+        const snippet = findFieldPageAndEvidence(pages, diagnostico.slice(0, 30)).evidenceSnippet || diagnostico.slice(0, 80);
+        localTraceability['diagnosticoPrincipal'] = {
+            value: diagnostico,
+            confidence: fieldsConf['diagnostico'] || 0.85,
+            source: 'local_text_layer',
+            origin: 'pdf_text_layer',
+            sourceReference: pageRef,
+            sourceDocument: filename,
+            page: firstPage,
+            pages: diagPages.length > 0 ? diagPages : [firstPage],
+            evidenceSnippet: snippet.slice(0, 80),
+            reviewStatus: 'pending_review',
+            requiresReview: true,
+            warnings: ['Pendiente de validación médica'],
+        };
+    }
 
     const isSparseScannedPdf = cleanText.length < 220 || (effectiveTotalPages > 0 && cleanText.length / effectiveTotalPages < 75);
 
@@ -955,6 +1042,8 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
         titular,
         dni,
         fechaNacimiento,
+        domicilio,
+        localidad,
         fechaEmision,
         fechaVencimiento,
         tipoAutorizacion,
@@ -1028,6 +1117,7 @@ export function consolidateDocumentExtractions(
                     sourceReference: rawTrace.sourceReference || rawTrace.source_reference || extraction.sourceDescription,
                     sourceDocument: filename,
                     page: typeof rawTrace.page === 'number' ? rawTrace.page : undefined,
+                    pages: Array.isArray(rawTrace.pages) ? rawTrace.pages : undefined,
                     evidenceSnippet: typeof rawTrace.evidenceSnippet === 'string' ? rawTrace.evidenceSnippet : undefined,
                     reviewStatus: rawTrace.reviewStatus || 'pending_review',
                     requiresReview: Boolean(rawTrace.requiresReview || rawTrace.requires_review),
@@ -1047,6 +1137,8 @@ export function consolidateDocumentExtractions(
         if (extraction.titular?.apellido) detectedFields.push('apellido');
         if (extraction.dni) detectedFields.push('dni');
         if (extraction.fechaNacimiento) detectedFields.push('fechaNacimiento');
+        if (extraction.domicilio) detectedFields.push('direccion');
+        if (extraction.localidad) detectedFields.push('localidad');
         if (extraction.numeroTramite) detectedFields.push('numeroTramite');
         if (extraction.fechaEmision) detectedFields.push('fechaAlta');
         if (extraction.fechaVencimiento) detectedFields.push('fechaVencimiento');
@@ -1119,6 +1211,8 @@ export function consolidateDocumentExtractions(
         if (extraction.titular?.apellido) assignOrConflict('apellido', 'Apellido', extraction.titular.apellido);
         if (extraction.dni) assignOrConflict('dni', 'DNI', extraction.dni);
         if (extraction.fechaNacimiento) assignOrConflict('fechaNacimiento', 'Fecha de Nacimiento', extraction.fechaNacimiento);
+        if (extraction.domicilio) assignOrConflict('direccion', 'Domicilio', extraction.domicilio);
+        if (extraction.localidad) assignOrConflict('localidad', 'Localidad', extraction.localidad);
         if (extraction.numeroTramite) assignOrConflict('numeroTramite', 'Número de Trámite', extraction.numeroTramite);
 
         // Tratamiento inteligente de fecha de alta: Únicamente certificados o constancias oficiales REPROCANN definen fechaAlta
@@ -1614,6 +1708,8 @@ export function applyProposalToSocioForm<T extends Record<string, any>>(
         'apellido',
         'dni',
         'fechaNacimiento',
+        'direccion',
+        'localidad',
         'numeroTramite',
         'fechaAlta',
         'fechaVencimiento',

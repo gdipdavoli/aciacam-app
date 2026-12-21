@@ -1669,6 +1669,7 @@ export default function NewSocioWizardPage() {
                                     { key: 'titular', label: 'Titular Detectado', val: detectedTitular, trace: fieldTraceability.nombre || fieldTraceability.apellido },
                                     { key: 'dni', label: 'DNI Detectado', val: c.dni || '', trace: fieldTraceability.dni },
                                     { key: 'fechaNacimiento', label: 'Fecha de Nacimiento', val: c.fechaNacimiento ? formatCalendarDate(c.fechaNacimiento) : '', trace: fieldTraceability.fechaNacimiento },
+                                    { key: 'direccion', label: 'Domicilio', val: c.direccion ? `${c.direccion}${c.localidad ? `, ${c.localidad}` : ''}` : '', trace: fieldTraceability.direccion || fieldTraceability.localidad },
                                     { key: 'numeroTramite', label: 'N° Trámite REPROCANN', val: c.numeroTramite || '', trace: fieldTraceability.numeroTramite },
                                     { key: 'fechaVencimiento', label: 'Vencimiento REPROCANN', val: c.fechaVencimiento ? formatCalendarDate(c.fechaVencimiento) : '', trace: fieldTraceability.fechaVencimiento },
                                     {
@@ -1698,7 +1699,7 @@ export default function NewSocioWizardPage() {
                                                     <p style={{ fontWeight: 600 }}>{r.val || 'No detectado'}</p>
                                                     {r.val && r.trace && (
                                                         <span style={{ fontSize: '0.7rem', color: 'hsl(var(--muted-foreground))' }}>
-                                                            {r.trace.sourceDocument || 'Documento'}{r.trace.page ? ` · Pág. ${r.trace.page}` : ''} · Conf. {Math.round((r.trace.confidence || 0) * 100)}%
+                                                            {r.trace.sourceDocument || 'Documento'}{r.trace.pages && r.trace.pages.length > 1 ? ` · Págs. ${r.trace.pages.join(', ')}` : (r.trace.page ? ` · Pág. ${r.trace.page}` : '')} · Conf. {Math.round((r.trace.confidence || 0) * 100)}%
                                                         </span>
                                                     )}
                                                 </div>
