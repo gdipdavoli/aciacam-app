@@ -1696,7 +1696,7 @@ export default function NewSocioWizardPage() {
                                                             {pill.label}
                                                         </span>
                                                     </div>
-                                                    <p style={{ fontWeight: 600 }}>{r.val || 'No detectado'}</p>
+                                                    <p style={{ fontWeight: 600, whiteSpace: 'pre-line' }}>{r.val || 'No detectado'}</p>
                                                     {r.val && r.trace && (
                                                         <span style={{ fontSize: '0.7rem', color: 'hsl(var(--muted-foreground))' }}>
                                                             {r.trace.sourceDocument || 'Documento'}{r.trace.pages && r.trace.pages.length > 1 ? ` · Págs. ${r.trace.pages.join(', ')}` : (r.trace.page ? ` · Pág. ${r.trace.page}` : '')} · Conf. {Math.round((r.trace.confidence || 0) * 100)}%
@@ -2255,8 +2255,8 @@ export default function NewSocioWizardPage() {
                                 <label style={{ display: 'block', marginBottom: '0.4rem', fontSize: '0.85rem', fontWeight: 500 }}>
                                     Diagnóstico / Indicación Clínica
                                 </label>
-                                <input
-                                    type="text"
+                                <textarea
+                                    rows={4}
                                     value={formData.diagnosticoPrincipal}
                                     onChange={(e) => handleChange('diagnosticoPrincipal', e.target.value)}
                                     placeholder="Patología o motivo de prescripción"
@@ -2265,7 +2265,8 @@ export default function NewSocioWizardPage() {
                                         padding: '0.6rem 0.8rem',
                                         borderRadius: 'var(--radius)',
                                         border: '1px solid hsl(var(--border))',
-                                        backgroundColor: 'hsl(var(--background))'
+                                        backgroundColor: 'hsl(var(--background))',
+                                        resize: 'vertical'
                                     }}
                                 />
                             </div>

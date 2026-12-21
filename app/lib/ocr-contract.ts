@@ -461,8 +461,12 @@ export function sanitizeLocalDoctorName(raw: string | undefined): string | undef
  *    recortar estrictamente antes de dichas secciones.
  * 3. NUNCA admitir fragmentos narrativos genéricos, cláusulas legales ni advertencias.
  */
-export function sanitizeDiagnosisWithMeta(raw: string | undefined): { value?: string; truncated: boolean } {
+export function sanitizeDiagnosisWithMeta(
+    raw: string | undefined,
+    options?: { isStructuredBlock?: boolean }
+): { value?: string; truncated: boolean } {
     if (!raw) return { value: undefined, truncated: false };
+    const isBlock = Boolean(options?.isStructuredBlock);
     const rawLower = raw.toLowerCase().trim();
 
     if (/\by\s+su\s+evoluci[oó]n\b/i.test(rawLower) || /^\s*y\s+su\b/i.test(rawLower)) {
@@ -471,15 +475,32 @@ export function sanitizeDiagnosisWithMeta(raw: string | undefined): { value?: st
 
     let trimmed = raw.replace(/\r/g, '').trim();
 
-    trimmed = trimmed.replace(/^(?:diagn[oó]stico(?:\s*m[eé]dico)?|patolog[ií]a|indicaci[oó]n\s*cl[ií]nica|cuadro(?:\s*cl[ií]nico)?|dx)[\s:\.#\-]*/i, '').trim();
+    trimmed = trimmed.replace(/^[\u2022\u25CF\u25AA\-\*\s]*(?:diagn[oó]sticos?(?:\s*m[eé]dicos?)?|patolog[ií]as?|indicaci[oó]n\s*cl[ií]nica|cuadro(?:\s*cl[ií]nico)?|dx)[\s:\.#\-]*/i, '').trim();
 
-    const sectionDelimiter = /(?:\.|\;|\n)\s*(?:antecedentes|tratamiento|evoluci[oó]n|historia(?:\s*cl[ií]nica)?|firma|sello|matr[ií]cula|posolog[ií]a|plan|m[eé]dico(?:\s*(?:tratante|actuante|responsable))?|profesional(?:\s*(?:tratante|interviniente|responsable))?|paciente\s*manifiesta|domicilio|direcci[oó]n|localidad|observaciones|sujeto\s+a|documento\s+sint[eé]tico|declaraci[oó]n\s+jurada|consentimiento\s+informado)\b|\s+(?:antecedentes|tratamiento|evoluci[oó]n|firma|sello|matr[ií]cula|posolog[ií]a|plan)\s*:/i;
-    const delimMatch = trimmed.match(sectionDelimiter);
-    if (delimMatch && delimMatch.index !== undefined && delimMatch.index > 0) {
-        trimmed = trimmed.substring(0, delimMatch.index).trim();
+    if (!isBlock) {
+        const sectionDelimiter = /(?:\.|\;|\n)\s*(?:antecedentes|s[ií]ntomas|tratamiento(?:\s+indicado)?|evoluci[oó]n|historia(?:\s*cl[ií]nica)?|firma|sello|matr[ií]cula|posolog[ií]a|plan|m[eé]dico(?:\s*(?:tratante|actuante|responsable))?|profesional(?:\s*(?:tratante|interviniente|responsable))?|paciente\s*manifiesta|domicilio|direcci[oó]n|localidad|observaciones|sujeto\s+a|documento\s+sint[eé]tico|declaraci[oó]n\s+jurada|consentimiento\s+informado)\b|\s+(?:antecedentes|s[ií]ntomas|tratamiento(?:\s+indicado)?|evoluci[oó]n|firma|sello|matr[ií]cula|posolog[ií]a|plan)\s*:/i;
+        const delimMatch = trimmed.match(sectionDelimiter);
+        if (delimMatch && delimMatch.index !== undefined && delimMatch.index > 0) {
+            trimmed = trimmed.substring(0, delimMatch.index).trim();
+        }
+        trimmed = trimmed.replace(/\s+/g, ' ').replace(/[\.\,\;\:\-\s]+$/, '').trim();
+    } else {
+        // Modo bloque estructurado: preservar viñetas que separan diagnósticos y reconstruir líneas partidas por salto de página
+        const lines = trimmed
+            .split('\n')
+            .map(l => l.trim())
+            .filter(l => l.length > 0 && !/^[\u2022\u25CF\u25AA\-\*]$/.test(l));
+        const rebuilt: string[] = [];
+        for (const line of lines) {
+            const startsBullet = /^[\u2022\u25CF\u25AA\-\*]/.test(line) || /^\d+[\.\)]\s+/.test(line);
+            if (startsBullet || rebuilt.length === 0) {
+                rebuilt.push(line.replace(/^[\u2022\u25CF\u25AA]\s*/, '• '));
+            } else {
+                rebuilt[rebuilt.length - 1] = `${rebuilt[rebuilt.length - 1]} ${line}`;
+            }
+        }
+        trimmed = rebuilt.join('\n').replace(/[\,\;\:\-\s]+$/, '').trim();
     }
-
-    trimmed = trimmed.replace(/\s+/g, ' ').replace(/[\.\,\;\:\-\s]+$/, '').trim();
 
     if (/^(?:y|o|e|u|de|del|la|el|los|las|su|sus|con|sin)\b/i.test(trimmed)) {
         return { value: undefined, truncated: false };
@@ -489,39 +510,52 @@ export function sanitizeDiagnosisWithMeta(raw: string | undefined): { value?: st
 
     const lower = trimmed.toLowerCase();
 
-    const narrativePhrasePatterns = [
-        /\by\s+no\s+refiere\b/i,
-        /\bno\s+refiere\s+efectos\b/i,
-        /\befectos\s+adversos\b/i,
-        /\brefiere\b/i,
-        /\bpresenta\s+cuadro\b/i,
-        /\btolerancia\b/i,
-        /\bbuena\s+tolerancia\b/i,
-        /\bseg[uú]n\s+criterio\b/i,
-        /\bgarant[ií]a\s+de\b/i,
-        /\bper[ií]odo\s+de\b/i,
-        /\bsujet[oa]\s+a\b/i,
-        /\bconstat[oó]\b/i
-    ];
-    for (const pattern of narrativePhrasePatterns) {
-        if (pattern.test(lower)) return { value: undefined, truncated: false };
-    }
+    if (isBlock) {
+        const legalBlockPatterns = [
+            /\bel\s+profesional\b/i,
+            /\bresponsabilidad\s+exclusiva\b/i,
+            /\bley\s+27\.?350\b/i,
+            /\bconsentimiento\s+informado\b/i,
+            /\bdeclaraci[oó]n\s+jurada\b/i,
+        ];
+        for (const pat of legalBlockPatterns) {
+            if (pat.test(lower)) return { value: undefined, truncated: false };
+        }
+    } else {
+        const narrativePhrasePatterns = [
+            /\by\s+no\s+refiere\b/i,
+            /\bno\s+refiere\s+efectos\b/i,
+            /\befectos\s+adversos\b/i,
+            /\brefiere\b/i,
+            /\bpresenta\s+cuadro\b/i,
+            /\btolerancia\b/i,
+            /\bbuena\s+tolerancia\b/i,
+            /\bseg[uú]n\s+criterio\b/i,
+            /\bgarant[ií]a\s+de\b/i,
+            /\bper[ií]odo\s+de\b/i,
+            /\bsujet[oa]\s+a\b/i,
+            /\bconstat[oó]\b/i
+        ];
+        for (const pattern of narrativePhrasePatterns) {
+            if (pattern.test(lower)) return { value: undefined, truncated: false };
+        }
 
-    const legalOrNarrativeWords = [
-        'ley', 'decreto', 'normativa', 'conforme', 'artículo', 'articulo',
-        'resolución', 'resolucion', 'garantía', 'garantia', 'resultado',
-        'efectos', 'secundarios', 'adversos', 'riesgos', 'consentimiento',
-        'informado', 'reprocann', 'programa', 'ministerio', 'salud',
-        'declaración', 'declaracion', 'jurada', 'manifiesta', 'declara',
-        'asociación', 'asociacion', 'según', 'segun', 'indica'
-    ];
-    for (const w of legalOrNarrativeWords) {
-        if (new RegExp(`(?:^|[^a-záéíóúñ])${w}(?:$|[^a-záéíóúñ])`, 'i').test(lower)) {
-            return { value: undefined, truncated: false };
+        const legalOrNarrativeWords = [
+            'ley', 'decreto', 'normativa', 'conforme', 'artículo', 'articulo',
+            'resolución', 'resolucion', 'garantía', 'garantia', 'resultado',
+            'efectos', 'secundarios', 'adversos', 'riesgos', 'consentimiento',
+            'informado', 'reprocann', 'programa', 'ministerio', 'salud',
+            'declaración', 'declaracion', 'jurada', 'manifiesta', 'declara',
+            'asociación', 'asociacion', 'según', 'segun', 'indica'
+        ];
+        for (const w of legalOrNarrativeWords) {
+            if (new RegExp(`(?:^|[^a-záéíóúñ])${w}(?:$|[^a-záéíóúñ])`, 'i').test(lower)) {
+                return { value: undefined, truncated: false };
+            }
         }
     }
 
-    const MAX_DIAGNOSIS_LEN = 800;
+    const MAX_DIAGNOSIS_LEN = isBlock ? 4000 : 800;
     if (trimmed.length > MAX_DIAGNOSIS_LEN) {
         return {
             value: trimmed.slice(0, MAX_DIAGNOSIS_LEN).trim(),
@@ -953,19 +987,20 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
         }
     });
     const diagSearchText = pageTaggedLines.map(x => x.text).join('\n');
-    const diagBoundaryLookahead = /(?=\n\s*(?:antecedentes|tratamiento|evoluci[oó]n|historia(?:\s*cl[ií]nica)?|firma|sello|matr[ií]cula|m\.n\.|m\.p\.|posolog[ií]a|plan|m[eé]dico|profesional|paciente|titular|dni|domicilio|direcci[oó]n|localidad|fecha|n[°ºo\.]?\s*(?:de\s*)?tr[aá]mite|observaciones|sujeto\s+a|documento\s+sint[eé]tico|declaraci[oó]n\s+jurada|consentimiento\s+informado)\b|$)/i;
-    const diagRegex = new RegExp(`(?:^|\\n)\\s*(?:diagn[oó]stico(?:\\s*m[eé]dico)?|patolog[ií]a|indicaci[oó]n\\s*cl[ií]nica|cuadro(?:\\s*cl[ií]nico)?)\\s*[:\\.#\\-]*\\s*([\\s\\S]{3,1000}?)${diagBoundaryLookahead.source}`, 'gi');
+    const diagBoundaryLookahead = /(?=\n\s*(?:[\u2022\u25CF\u25AA\-\*]\s*)?(?:s[ií]ntomas|tratamiento(?:\s+indicado)?|antecedentes|evoluci[oó]n|historia(?:\s*cl[ií]nica)?|resumen\s+de\s+historia|firma|sello|matr[ií]cula|m\.n\.|m\.p\.|posolog[ií]a|plan(?:\s+de\s+tratamiento)?|m[eé]dico|profesional|paciente|titular|dni|domicilio|direcci[oó]n|localidad|fecha|n[°ºo\.]?\s*(?:de\s*)?tr[aá]mite|observaciones|consentimiento\s+del\s+(?:paciente|profesional)|2\.\d+\.?\s*|sujeto\s+a|documento\s+sint[eé]tico|declaraci[oó]n\s+jurada|consentimiento\s+informado)\b|$)/i;
+    const diagRegex = new RegExp(`(?:^|\\n)\\s*[\\u2022\\u25CF\\u25AA\\-\\*\\s]*(?:diagn[oó]sticos?(?:\\s*m[eé]dicos?)?|patolog[ií]as?|indicaci[oó]n\\s*cl[ií]nica|cuadro(?:\\s*cl[ií]nico)?)\\s*[:\\.#\\-]*\\s*([\\s\\S]{3,6000}?)${diagBoundaryLookahead.source}`, 'gi');
 
     for (const dm of diagSearchText.matchAll(diagRegex)) {
         sawRawDiagLabel = true;
         const rawBlock = dm[1];
-        const diagMeta = sanitizeDiagnosisWithMeta(rawBlock);
+        const isMultiDiagHeading = /diagn[oó]sticos|[\u2022\u25CF\u25AA]/i.test(dm[0]);
+        const diagMeta = sanitizeDiagnosisWithMeta(rawBlock, { isStructuredBlock: isMultiDiagHeading || rawBlock.includes('\n') });
         if (diagMeta.value) {
             diagnostico = diagMeta.value;
             diagTruncated = diagMeta.truncated;
             fieldsConf['diagnostico'] = diagTruncated ? 0.65 : 0.85;
             if (diagTruncated) {
-                warnings.push('Diagnóstico extenso: el texto supera el límite de extracción automática (800 caracteres) y fue acotado; verificar el documento completo.');
+                warnings.push('Diagnóstico extenso: el texto supera el límite de extracción automática (4000 caracteres) y fue acotado; verificar el documento completo.');
             }
             // Determinar páginas de procedencia de cada línea incluida en el bloque
             const blockLines = rawBlock.split('\n').map(s => s.trim()).filter(Boolean);
@@ -1051,7 +1086,7 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
             reviewStatus: 'pending_review',
             requiresReview: true,
             warnings: diagTruncated
-                ? ['Pendiente de validación médica', 'Extracción incompleta: diagnóstico extenso acotado a 800 caracteres']
+                ? ['Pendiente de validación médica', 'Extracción incompleta: diagnóstico extenso acotado a 4000 caracteres']
                 : ['Pendiente de validación médica'],
         };
     }
@@ -1316,7 +1351,13 @@ export function consolidateDocumentExtractions(
 
         if (extraction.diagnostico) {
             const isGemini = extraction.extractionSource === 'agent_core_gemini';
-            const effectiveDiagnosis = sanitizeDiagnosis(extraction.diagnostico) || (isGemini ? extraction.diagnostico : undefined);
+            const isMultiOrBlockDiag =
+                extraction.diagnostico.includes('\n') ||
+                extraction.diagnostico.length > 250 ||
+                (extraction.fieldTraceability?.diagnosticoPrincipal?.pages?.length || 0) > 1;
+            const effectiveDiagnosis =
+                sanitizeDiagnosisWithMeta(extraction.diagnostico, { isStructuredBlock: isMultiOrBlockDiag }).value ||
+                (isGemini ? extraction.diagnostico : undefined);
             if (!effectiveDiagnosis) {
                 // Diagnóstico ambiguo o descartado por heurística de integridad clínica
                 continue;

@@ -353,7 +353,7 @@ export async function POST(req: NextRequest) {
                             }
                             const cleanDoc = sanitizeLocalDoctorName(parsed?.medico_nombre || undefined);
                             const cleanMat = sanitizeLocalMatricula(parsed?.medico_matricula || undefined);
-                            const diagMeta = sanitizeDiagnosisWithMeta(parsed?.diagnostico || undefined);
+                            const diagMeta = sanitizeDiagnosisWithMeta(parsed?.diagnostico || undefined, { isStructuredBlock: true });
                             const cleanDiag = diagMeta.value;
                             const isDiagIncomplete = diagMeta.truncated || Boolean(parsed?.diagnostico_incompleto);
                             if (isDiagIncomplete) {
