@@ -297,66 +297,154 @@ export async function POST(req: NextRequest) {
                 const directGeminiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY;
                 if (directGeminiKey && (!isPdf || detectedPages <= 6)) {
                     try {
-                        const geminiModel = process.env.GEMINI_VISION_MODEL || 'gemini-2.5-flash';
+                        const geminiModel = process.env.GEMINI_VISION_MODEL || 'gemini-3.5-flash-lite';
+                        const candidateModels = process.env.GEMINI_VISION_MODEL
+                            ? [geminiModel]
+                            : [geminiModel, 'gemini-3-flash-preview'];
                         const prompt = [
-                            'Extrae en JSON estricto los datos visibles de esta credencial/documento argentino (REPROCANN, Consentimiento Informado, DNI o Receta).',
-                            'No inventes ni inferiras campos no legibles; usa null cuando falten.',
-                            'Claves exactas: document_type ("reprocann"|"consentimiento"|"dni"|"receta"|"desconocido"), nombre, apellido, dni, fecha_nacimiento (YYYY-MM-DD), numero_tramite, fecha_emision (YYYY-MM-DD), fecha_vencimiento (YYYY-MM-DD), tipo_autorizacion, medico_nombre, medico_matricula, diagnostico, is_legible (boolean).'
+                            'Extrae en JSON estricto los datos visibles de este documento argentino (REPROCANN, Consentimiento Informado, Constancia de Trámite, DNI o Receta).',
+                            'REGLAS ESTRICTAS: No inventes, resumas ni infieras campos ausentes o ilegibles; usa null cuando falten.',
+                            'Para REPROCANN: si incluye notas legales sobre consentimiento o DJJJ en el pie, sigue siendo "reprocann". No infieras tipo_autorizacion si no figura expresamente.',
+                            'Para Consentimiento o DNI: fecha_emision y fecha_vencimiento deben ser null (no confundir vencimiento del DNI ni firma con vigencia REPROCANN).',
+                            'Para diagnostico: transcribe el diagnóstico médico literal y completo aunque continúe en otra página, sin truncar ni resumir.',
+                            'Claves exactas: document_type ("reprocann"|"consentimiento"|"constancia_tramite"|"dni"|"receta"|"desconocido"), nombre, apellido, dni, fecha_nacimiento (YYYY-MM-DD), domicilio, localidad, numero_tramite, fecha_emision (YYYY-MM-DD), fecha_vencimiento (YYYY-MM-DD), tipo_autorizacion ("ong"|"autocultivo"|"cultivador_solidario"|null), medico_nombre, medico_matricula, diagnostico, diagnostico_pages (array de enteros 1-based), field_pages (objeto campo->entero 1-based), is_legible (boolean).'
                         ].join(' ');
-                        const gRes = await fetch(
-                            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(directGeminiKey)}`,
-                            {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({
-                                    contents: [{
-                                        parts: [
-                                            { text: prompt },
-                                            { inline_data: { mime_type: fileMime, data: base64Content } }
-                                        ]
-                                    }],
-                                    generationConfig: { responseMimeType: 'application/json', temperature: 0 }
-                                }),
-                                signal: AbortSignal.timeout(AGENT_CORE_TIMEOUT_MS),
-                            }
-                        );
-                        if (gRes.ok) {
+                        let gRes: Response | null = null;
+                        let usedGeminiModel = geminiModel;
+                        const deadline = Date.now() + AGENT_CORE_TIMEOUT_MS;
+                        for (const modelCandidate of candidateModels) {
+                            const remainingMs = Math.max(2000, deadline - Date.now());
+                            usedGeminiModel = modelCandidate;
+                            gRes = await fetch(
+                                `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelCandidate)}:generateContent?key=${encodeURIComponent(directGeminiKey)}`,
+                                {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({
+                                        contents: [{
+                                            parts: [
+                                                { text: prompt },
+                                                { inline_data: { mime_type: fileMime, data: base64Content } }
+                                            ]
+                                        }],
+                                        generationConfig: { responseMimeType: 'application/json', temperature: 0 }
+                                    }),
+                                    signal: AbortSignal.timeout(remainingMs),
+                                }
+                            );
+                            if (gRes.ok || (gRes.status !== 503 && gRes.status !== 429)) break;
+                        }
+                        if (gRes && gRes.ok) {
                             const gJson: any = await gRes.json();
                             const rawText = gJson?.candidates?.[0]?.content?.parts?.[0]?.text || '';
                             const parsed = JSON.parse(rawText);
+                            const docType = (['reprocann', 'consentimiento', 'constancia_tramite', 'dni', 'receta'].includes(parsed?.document_type)
+                                ? parsed.document_type
+                                : 'desconocido') as any;
                             const cleanDoc = sanitizeLocalDoctorName(parsed?.medico_nombre || undefined);
                             const cleanMat = sanitizeLocalMatricula(parsed?.medico_matricula || undefined);
                             const cleanDiag = sanitizeDiagnosis(parsed?.diagnostico || undefined);
+                            const normNombre = typeof parsed?.nombre === 'string' && parsed.nombre.trim() ? parsed.nombre.trim() : undefined;
+                            const normApellido = typeof parsed?.apellido === 'string' && parsed.apellido.trim() ? parsed.apellido.trim() : undefined;
+                            const normDni = normalizeDni(parsed?.dni) || undefined;
+                            const normNac = normalizeCalendarDate(parsed?.fecha_nacimiento) || undefined;
+                            const normDom = typeof parsed?.domicilio === 'string' && parsed.domicilio.trim() ? parsed.domicilio.trim() : undefined;
+                            const normLoc = typeof parsed?.localidad === 'string' && parsed.localidad.trim() ? parsed.localidad.trim() : undefined;
+                            const normTramite = typeof parsed?.numero_tramite === 'string' && parsed.numero_tramite.trim() ? parsed.numero_tramite.trim() : undefined;
+                            const normEmision = docType === 'reprocann' ? (normalizeCalendarDate(parsed?.fecha_emision) || undefined) : undefined;
+                            const normVenc = (docType !== 'consentimiento' && docType !== 'dni') ? (normalizeCalendarDate(parsed?.fecha_vencimiento) || undefined) : undefined;
+                            const normAut = (docType === 'reprocann' && typeof parsed?.tipo_autorizacion === 'string' && parsed.tipo_autorizacion.trim())
+                                ? parsed.tipo_autorizacion.trim().toLowerCase()
+                                : undefined;
+
+                            const fieldPages: Record<string, number> = parsed?.field_pages && typeof parsed.field_pages === 'object' ? parsed.field_pages : {};
+                            const diagPages: number[] = Array.isArray(parsed?.diagnostico_pages)
+                                ? parsed.diagnostico_pages.filter((p: any) => typeof p === 'number' && p >= 1)
+                                : [];
+
+                            const visionTrace: Record<string, any> = {};
+                            const addVisionTrace = (key: string, val: string | undefined, pageKey: string, requiresRev = false) => {
+                                if (!val) return;
+                                const p = typeof fieldPages[pageKey] === 'number' && fieldPages[pageKey] >= 1 ? fieldPages[pageKey] : 1;
+                                visionTrace[key] = {
+                                    value: val,
+                                    confidence: 0.88,
+                                    source: 'agent_core_gemini',
+                                    origin: 'ocr_visual',
+                                    sourceReference: `Gemini Vision (Pág. ${p})`,
+                                    sourceDocument: file.name,
+                                    page: p,
+                                    reviewStatus: 'pending_review',
+                                    requiresReview: requiresRev,
+                                    warnings: [],
+                                };
+                            };
+                            addVisionTrace('nombre', normNombre, 'nombre');
+                            addVisionTrace('apellido', normApellido, 'apellido');
+                            addVisionTrace('dni', normDni, 'dni');
+                            addVisionTrace('fechaNacimiento', normNac, 'fecha_nacimiento');
+                            addVisionTrace('direccion', normDom, 'domicilio');
+                            addVisionTrace('localidad', normLoc, 'localidad');
+                            addVisionTrace('numeroTramite', normTramite, 'numero_tramite');
+                            addVisionTrace('fechaEmision', normEmision, 'fecha_emision');
+                            addVisionTrace('fechaVencimiento', normVenc, 'fecha_vencimiento');
+                            addVisionTrace('tipoAutorizacion', normAut, 'tipo_autorizacion');
+                            addVisionTrace('medicoNombre', cleanDoc, 'medico_nombre');
+                            addVisionTrace('medicoMatricula', cleanMat, 'medico_matricula');
+                            if (cleanDiag) {
+                                const firstP = diagPages[0] || (typeof fieldPages['diagnostico'] === 'number' ? fieldPages['diagnostico'] : 1);
+                                visionTrace['diagnosticoPrincipal'] = {
+                                    value: cleanDiag,
+                                    confidence: 0.85,
+                                    source: 'agent_core_gemini',
+                                    origin: 'ocr_visual',
+                                    sourceReference: diagPages.length > 1
+                                        ? `Gemini Vision (Págs. ${diagPages[0]}-${diagPages[diagPages.length - 1]})`
+                                        : `Gemini Vision (Pág. ${firstP})`,
+                                    sourceDocument: file.name,
+                                    page: firstP,
+                                    pages: diagPages.length > 0 ? diagPages : [firstP],
+                                    reviewStatus: 'pending_review',
+                                    requiresReview: true,
+                                    warnings: ['Pendiente de validación médica'],
+                                };
+                            }
+
+                            const detectedCount = Object.keys(visionTrace).length;
+                            const isLegibleResult = Boolean(parsed?.is_legible) && detectedCount > 0;
+
                             agentCoreExtraction = {
-                                documentType: (['reprocann', 'consentimiento', 'dni', 'receta'].includes(parsed?.document_type)
-                                    ? parsed.document_type
-                                    : 'desconocido') as any,
-                                titular: (parsed?.nombre || parsed?.apellido) ? {
-                                    nombre: parsed?.nombre || undefined,
-                                    apellido: parsed?.apellido || undefined,
+                                documentType: docType,
+                                titular: (normNombre || normApellido) ? {
+                                    nombre: normNombre,
+                                    apellido: normApellido,
                                 } : undefined,
-                                dni: normalizeDni(parsed?.dni) || undefined,
-                                fechaNacimiento: normalizeCalendarDate(parsed?.fecha_nacimiento) || undefined,
-                                numeroTramite: parsed?.numero_tramite || undefined,
-                                fechaEmision: normalizeCalendarDate(parsed?.fecha_emision) || undefined,
-                                fechaVencimiento: normalizeCalendarDate(parsed?.fecha_vencimiento) || undefined,
-                                tipoAutorizacion: parsed?.tipo_autorizacion || undefined,
+                                dni: normDni,
+                                fechaNacimiento: normNac,
+                                domicilio: normDom,
+                                localidad: normLoc,
+                                numeroTramite: normTramite,
+                                fechaEmision: normEmision,
+                                fechaVencimiento: normVenc,
+                                tipoAutorizacion: normAut,
                                 medico: (cleanDoc || cleanMat) ? { nombre: cleanDoc, matricula: cleanMat } : undefined,
                                 diagnostico: cleanDiag,
-                                confidence: { overall: parsed?.is_legible ? 0.85 : 0.3, fields: {} },
-                                isLegible: Boolean(parsed?.is_legible),
+                                confidence: { overall: isLegibleResult ? 0.88 : 0.2, fields: {} },
+                                isLegible: isLegibleResult,
                                 extractionSource: 'agent_core_gemini',
-                                sourceDescription: `Gemini Vision Read-Only (${geminiModel})`,
+                                sourceDescription: `Gemini Vision Read-Only (${usedGeminiModel})`,
                                 warnings: ['Extracción visual asistida (solo lectura). Requiere validación humana obligatoria.'],
                                 errors: [],
                                 humanValidated: false,
                                 totalPages: detectedPages,
-                                requiresVisualOcr: false,
-                                hasImageOnlyLayer: !isPdf,
+                                requiresVisualOcr: !isLegibleResult,
+                                hasImageOnlyLayer: !isPdf || detectedCount > 0,
+                                detectedFieldsCount: detectedCount,
+                                fieldTraceability: visionTrace,
                                 canRetryGemini: false,
                             };
                         } else {
-                            failureReason = failureReason || `Gemini Vision retornó HTTP ${gRes.status}`;
+                            failureReason = failureReason || `Gemini Vision retornó HTTP ${gRes?.status ?? 'ERROR'}`;
                         }
                     } catch (gErr: any) {
                         failureReason = failureReason || gErr?.message || 'Error al invocar Gemini Vision directo';
@@ -443,7 +531,9 @@ export async function POST(req: NextRequest) {
                         humanValidated: false,
                         totalPages: 1,
                         requiresVisualOcr: true,
-                        hasImageOnlyLayer: true
+                        hasImageOnlyLayer: true,
+                        canRetryGemini: canRetry && (hasAgentCoreConfig || Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY)),
+                        failureReason: failureReason || undefined
                     }
                 });
             }
