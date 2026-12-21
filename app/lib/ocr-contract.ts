@@ -461,41 +461,34 @@ export function sanitizeLocalDoctorName(raw: string | undefined): string | undef
  *    recortar estrictamente antes de dichas secciones.
  * 3. NUNCA admitir fragmentos narrativos genéricos, cláusulas legales ni advertencias.
  */
-export function sanitizeDiagnosis(raw: string | undefined): string | undefined {
-    if (!raw) return undefined;
+export function sanitizeDiagnosisWithMeta(raw: string | undefined): { value?: string; truncated: boolean } {
+    if (!raw) return { value: undefined, truncated: false };
     const rawLower = raw.toLowerCase().trim();
 
-    // 0. Frases narrativas completas que descalifican inmediatamente cualquier texto clínico
     if (/\by\s+su\s+evoluci[oó]n\b/i.test(rawLower) || /^\s*y\s+su\b/i.test(rawLower)) {
-        return undefined;
+        return { value: undefined, truncated: false };
     }
 
     let trimmed = raw.replace(/\r/g, '').trim();
 
-    // 1. Quitar prefijos comunes: Diagnóstico:, Patología:, Dx:, Cuadro:
     trimmed = trimmed.replace(/^(?:diagn[oó]stico(?:\s*m[eé]dico)?|patolog[ií]a|indicaci[oó]n\s*cl[ií]nica|cuadro(?:\s*cl[ií]nico)?|dx)[\s:\.#\-]*/i, '').trim();
 
-    // 2. Recortar antes de secciones clínicas complementarias, evolución o firmas (admite saltos de línea dentro del diagnóstico)
     const sectionDelimiter = /(?:\.|\;|\n)\s*(?:antecedentes|tratamiento|evoluci[oó]n|historia(?:\s*cl[ií]nica)?|firma|sello|matr[ií]cula|posolog[ií]a|plan|m[eé]dico(?:\s*(?:tratante|actuante|responsable))?|profesional(?:\s*(?:tratante|interviniente|responsable))?|paciente\s*manifiesta|domicilio|direcci[oó]n|localidad|observaciones|sujeto\s+a|documento\s+sint[eé]tico|declaraci[oó]n\s+jurada|consentimiento\s+informado)\b|\s+(?:antecedentes|tratamiento|evoluci[oó]n|firma|sello|matr[ií]cula|posolog[ií]a|plan)\s*:/i;
     const delimMatch = trimmed.match(sectionDelimiter);
     if (delimMatch && delimMatch.index !== undefined && delimMatch.index > 0) {
         trimmed = trimmed.substring(0, delimMatch.index).trim();
     }
 
-    // 3. Normalizar saltos de línea internos a espacio simple conservando el texto literal
     trimmed = trimmed.replace(/\s+/g, ' ').replace(/[\.\,\;\:\-\s]+$/, '').trim();
 
-    // Descartar fragmentos que comienzan con conjunciones o posesivos aislados (ej. "y su", "de la")
     if (/^(?:y|o|e|u|de|del|la|el|los|las|su|sus|con|sin)\b/i.test(trimmed)) {
-        return undefined;
+        return { value: undefined, truncated: false };
     }
 
-    // Longitud razonable para diagnóstico multi-línea (admite siglas clínicas como TEA, TOC, ELA)
-    if (trimmed.length > 300 || trimmed.length < 3) return undefined;
+    if (trimmed.length < 3) return { value: undefined, truncated: false };
 
     const lower = trimmed.toLowerCase();
 
-    // Patrones narrativos sobre el fragmento final
     const narrativePhrasePatterns = [
         /\by\s+no\s+refiere\b/i,
         /\bno\s+refiere\s+efectos\b/i,
@@ -511,7 +504,7 @@ export function sanitizeDiagnosis(raw: string | undefined): string | undefined {
         /\bconstat[oó]\b/i
     ];
     for (const pattern of narrativePhrasePatterns) {
-        if (pattern.test(lower)) return undefined;
+        if (pattern.test(lower)) return { value: undefined, truncated: false };
     }
 
     const legalOrNarrativeWords = [
@@ -523,10 +516,24 @@ export function sanitizeDiagnosis(raw: string | undefined): string | undefined {
         'asociación', 'asociacion', 'según', 'segun', 'indica'
     ];
     for (const w of legalOrNarrativeWords) {
-        if (lower.includes(w)) return undefined;
+        if (new RegExp(`(?:^|[^a-záéíóúñ])${w}(?:$|[^a-záéíóúñ])`, 'i').test(lower)) {
+            return { value: undefined, truncated: false };
+        }
     }
 
-    return trimmed;
+    const MAX_DIAGNOSIS_LEN = 800;
+    if (trimmed.length > MAX_DIAGNOSIS_LEN) {
+        return {
+            value: trimmed.slice(0, MAX_DIAGNOSIS_LEN).trim(),
+            truncated: true,
+        };
+    }
+
+    return { value: trimmed, truncated: false };
+}
+
+export function sanitizeDiagnosis(raw: string | undefined): string | undefined {
+    return sanitizeDiagnosisWithMeta(raw).value;
 }
 
 export function sanitizeLocalDiagnosis(raw: string | undefined): string | undefined {
@@ -613,13 +620,21 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
 
     const hasReprocannBrand = textLower.includes('reprocann') || textLower.includes('programa de cannabis');
     const hasReprocannHeader = headerLower.includes('reprocann') || headerLower.includes('programa de cannabis');
+    const hasReprocannCredHeader = hasReprocannHeader && (
+        headerLower.includes('credencial') ||
+        headerLower.includes('certificado') ||
+        headerLower.includes('carnet') ||
+        headerLower.includes('vigente') ||
+        headerLower.includes('ministerio de salud')
+    );
     const hasReprocannCredFields =
         textLower.includes('credencial') ||
         textLower.includes('carnet') ||
         textLower.includes('certificado') ||
         textLower.includes('vigente') ||
         /(?:n[°ºo\.]?\s*de\s*tr[aá]mite|nro\.?\s*de\s*tr[aá]mite|n[uú]mero\s*de\s*tr[aá]mite)/i.test(textLower) ||
-        /(?:v[aá]lido\s+hasta|fecha\s+de\s+emisi[oó]n)/i.test(textLower);
+        /(?:v[aá]lido\s+hasta|fecha\s+de\s+emisi[oó]n)/i.test(textLower) ||
+        (hasReprocannCredHeader && /(?:paciente|titular)/i.test(textLower) && /(?:m[eé]dico|matr[ií]cula|diagn[oó]stico)/i.test(textLower));
 
     const hasConsentHeader =
         headerLower.includes('consentimiento informado') ||
@@ -655,11 +670,11 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
         textLower.includes('indicacion medica') ||
         textLower.includes('indicación médica');
 
-    const strongReprocann = hasReprocannBrand && hasReprocannCredFields && !hasConstanciaHeader;
-    const strongConsent = hasConsentHeader || (hasConsentBody && !hasReprocannHeader);
-    const strongConstancia = hasConstanciaHeader || (hasConstanciaBody && !hasReprocannHeader && !hasConsentHeader);
+    const strongReprocann = hasReprocannBrand && hasReprocannCredFields && !hasConstanciaHeader && !(hasConsentHeader && !hasReprocannCredHeader);
+    const strongConsent = hasConsentHeader || (hasConsentBody && !hasReprocannCredHeader);
+    const strongConstancia = hasConstanciaHeader || (hasConstanciaBody && !hasReprocannCredHeader && !hasConsentHeader);
 
-    if (strongReprocann && hasConsentHeader) {
+    if (hasReprocannCredHeader && hasConsentHeader) {
         // Conflicto real en encabezado: dejar pendiente de revisión manual
         docType = 'desconocido';
         warnings.push('Conflicto de clasificación documental: el encabezado contiene marcadores de REPROCANN y de Consentimiento/DDJJ. Requiere confirmación manual.');
@@ -914,9 +929,10 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
         warnings.push('Nombre de profesional médico no concluyente en capa de texto. Se requiere validación manual o visión multimodal.');
     }
 
-    // 9. Extracción de Diagnóstico o Indicación Clínica (soporte multi-línea y entre páginas)
+    // 9. Extracción de Diagnóstico o Indicación Clínica (soporte multi-línea y entre páginas, sin truncamiento silencioso)
     let diagnostico: string | undefined;
     let diagPages: number[] = [];
+    let diagTruncated = false;
     let sawRawDiagLabel = false;
     const stripPageBoundaryNoise = (pageText: string, pageIdx: number): string => {
         const lines = String(pageText || '').replace(/\r/g, '').split('\n');
@@ -938,15 +954,19 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
     });
     const diagSearchText = pageTaggedLines.map(x => x.text).join('\n');
     const diagBoundaryLookahead = /(?=\n\s*(?:antecedentes|tratamiento|evoluci[oó]n|historia(?:\s*cl[ií]nica)?|firma|sello|matr[ií]cula|m\.n\.|m\.p\.|posolog[ií]a|plan|m[eé]dico|profesional|paciente|titular|dni|domicilio|direcci[oó]n|localidad|fecha|n[°ºo\.]?\s*(?:de\s*)?tr[aá]mite|observaciones|sujeto\s+a|documento\s+sint[eé]tico|declaraci[oó]n\s+jurada|consentimiento\s+informado)\b|$)/i;
-    const diagRegex = new RegExp(`(?:^|\\n)\\s*(?:diagn[oó]stico(?:\\s*m[eé]dico)?|patolog[ií]a|indicaci[oó]n\\s*cl[ií]nica|cuadro(?:\\s*cl[ií]nico)?)\\s*[:\\.#\\-]*\\s*([\\s\\S]{3,320}?)${diagBoundaryLookahead.source}`, 'gi');
+    const diagRegex = new RegExp(`(?:^|\\n)\\s*(?:diagn[oó]stico(?:\\s*m[eé]dico)?|patolog[ií]a|indicaci[oó]n\\s*cl[ií]nica|cuadro(?:\\s*cl[ií]nico)?)\\s*[:\\.#\\-]*\\s*([\\s\\S]{3,1000}?)${diagBoundaryLookahead.source}`, 'gi');
 
     for (const dm of diagSearchText.matchAll(diagRegex)) {
         sawRawDiagLabel = true;
         const rawBlock = dm[1];
-        const candidate = sanitizeLocalDiagnosis(rawBlock);
-        if (candidate) {
-            diagnostico = candidate;
-            fieldsConf['diagnostico'] = 0.85;
+        const diagMeta = sanitizeDiagnosisWithMeta(rawBlock);
+        if (diagMeta.value) {
+            diagnostico = diagMeta.value;
+            diagTruncated = diagMeta.truncated;
+            fieldsConf['diagnostico'] = diagTruncated ? 0.65 : 0.85;
+            if (diagTruncated) {
+                warnings.push('Diagnóstico extenso: el texto supera el límite de extracción automática (800 caracteres) y fue acotado; verificar el documento completo.');
+            }
             // Determinar páginas de procedencia de cada línea incluida en el bloque
             const blockLines = rawBlock.split('\n').map(s => s.trim()).filter(Boolean);
             const matchedPages = new Set<number>();
@@ -1030,7 +1050,9 @@ export function extractDataFromDocumentText(textOrPages: string | string[], file
             evidenceSnippet: snippet.slice(0, 80),
             reviewStatus: 'pending_review',
             requiresReview: true,
-            warnings: ['Pendiente de validación médica'],
+            warnings: diagTruncated
+                ? ['Pendiente de validación médica', 'Extracción incompleta: diagnóstico extenso acotado a 800 caracteres']
+                : ['Pendiente de validación médica'],
         };
     }
 

@@ -191,7 +191,43 @@ async function run() {
         assert.equal(kept.formData.medicoNombre, 'Dr. Fijo');
     });
 
-    console.log(`=== OCR-02 SUITE COMPLETE: ${passed}/6 PASS ===`);
+    await test('OCR-02D.1: Certificado REPROCANN parcial sin fechas se clasifica como reprocann; evidencia insuficiente devuelve desconocido', () => {
+        const partialRep = [
+            'REPROCANN - CERTIFICADO MÉDICO',
+            'Paciente: GOMEZ, LUCIA VALENTINA',
+            'DNI: 38.456.789',
+            'Médico tratante: Dra. Mariana Torres',
+            'Diagnóstico: Dolor neuropático crónico',
+        ].join('\n');
+        const extPartial = extractDataFromDocumentText([partialRep], 'adjunto.pdf', 1);
+        assert.equal(extPartial.documentType, 'reprocann');
+
+        const insufficient = extractDataFromDocumentText(
+            ['Nombre y Apellido: Juan Perez\nDNI: 30.111.222\nTexto genérico sin encabezado ni estructura.'],
+            'reprocann_sin_evidencia.pdf',
+            1
+        );
+        assert.equal(insufficient.documentType, 'desconocido');
+    });
+
+    await test('OCR-02D.2: Diagnóstico extenso (>300 chars) se conserva completo y >800 chars advierte acotamiento sin truncamiento silencioso', () => {
+        const longDiag = 'Dolor neuropático crónico refractario secundario a lesión medular traumática dorsal con espasticidad severa, parestesias distales en miembros inferiores, alodinia mecánica persistente y trastornos del sueño asociados que no respondieron a esquemas farmacológicos convencionales de primera y segunda línea durante más de veinticuatro meses de seguimiento clínico continuo en consultorio especializado.';
+        assert.ok(longDiag.length > 350 && longDiag.length < 800);
+        const extLong = extractDataFromDocumentText([
+            `REPROCANN - CREDENCIAL\nPaciente: Gomez, Lucia\nDNI: 38.456.789\nDiagnóstico: ${longDiag}`,
+        ], 'extenso.pdf', 1);
+        assert.equal(extLong.diagnostico, longDiag.replace(/\.$/, ''));
+
+        const over800 = 'Dolor crónico neuropático persistente '.repeat(26).trim();
+        assert.ok(over800.length > 800);
+        const extOver = extractDataFromDocumentText([
+            `REPROCANN - CREDENCIAL\nPaciente: Gomez, Lucia\nDNI: 38.456.789\nDiagnóstico: ${over800}`,
+        ], 'muy_extenso.pdf', 1);
+        assert.ok(extOver.diagnostico && extOver.diagnostico.length === 800);
+        assert.ok(extOver.warnings.some(w => w.includes('Diagnóstico extenso')));
+    });
+
+    console.log(`=== OCR-02 SUITE COMPLETE: ${passed}/8 PASS ===`);
 }
 
 run().catch((err) => {

@@ -7,6 +7,7 @@ import {
     consolidateDocumentExtractions,
     validateIdentityMatch,
     sanitizeDiagnosis,
+    sanitizeDiagnosisWithMeta,
     sanitizeLocalDoctorName,
     sanitizeLocalMatricula,
     normalizeCalendarDate,
@@ -304,10 +305,10 @@ export async function POST(req: NextRequest) {
                         const prompt = [
                             'Extrae en JSON estricto los datos visibles de este documento argentino (REPROCANN, Consentimiento Informado, Constancia de Trámite, DNI o Receta).',
                             'REGLAS ESTRICTAS: No inventes, resumas ni infieras campos ausentes o ilegibles; usa null cuando falten.',
-                            'Para REPROCANN: si incluye notas legales sobre consentimiento o DJJJ en el pie, sigue siendo "reprocann". No infieras tipo_autorizacion si no figura expresamente.',
+                            'CLASIFICACIÓN: Evalúa encabezados institucionales, referencias explícitas a REPROCANN, número de trámite, datos del paciente, datos del médico y estructura documental (NO dependas únicamente de la presencia de fechas). Un certificado/credencial con encabezado REPROCANN y número de trámite/paciente/médico debe clasificarse como "reprocann" aunque no tenga fechas; si incluye notas legales sobre consentimiento o DDJJ en el pie sigue siendo "reprocann". Solo clasifica como "consentimiento" si su encabezado/estructura corresponde a Consentimiento Informado Bilateral o Declaración Jurada. Si la evidencia es insuficiente o contradictoria, usa "desconocido".',
                             'Para Consentimiento o DNI: fecha_emision y fecha_vencimiento deben ser null (no confundir vencimiento del DNI ni firma con vigencia REPROCANN).',
-                            'Para diagnostico: transcribe el diagnóstico médico literal y completo aunque continúe en otra página, sin truncar ni resumir.',
-                            'Claves exactas: document_type ("reprocann"|"consentimiento"|"constancia_tramite"|"dni"|"receta"|"desconocido"), nombre, apellido, dni, fecha_nacimiento (YYYY-MM-DD), domicilio, localidad, numero_tramite, fecha_emision (YYYY-MM-DD), fecha_vencimiento (YYYY-MM-DD), tipo_autorizacion ("ong"|"autocultivo"|"cultivador_solidario"|null), medico_nombre, medico_matricula, diagnostico, diagnostico_pages (array de enteros 1-based), field_pages (objeto campo->entero 1-based), is_legible (boolean).'
+                            'Para diagnostico: transcribe el diagnóstico médico literal y completo aunque continúe en otra página, sin truncar ni resumir; marca diagnostico_incompleto=true si el texto aparece cortado.',
+                            'Claves exactas: document_type ("reprocann"|"consentimiento"|"constancia_tramite"|"dni"|"receta"|"desconocido"), has_reprocann_header (boolean), has_consentimiento_header (boolean), nombre, apellido, dni, fecha_nacimiento (YYYY-MM-DD), domicilio, localidad, numero_tramite, fecha_emision (YYYY-MM-DD), fecha_vencimiento (YYYY-MM-DD), tipo_autorizacion ("ong"|"autocultivo"|"cultivador_solidario"|null), medico_nombre, medico_matricula, diagnostico, diagnostico_incompleto (boolean), diagnostico_pages (array de enteros 1-based), field_pages (objeto campo->entero 1-based), is_legible (boolean).'
                         ].join(' ');
                         let gRes: Response | null = null;
                         let usedGeminiModel = geminiModel;
@@ -338,12 +339,26 @@ export async function POST(req: NextRequest) {
                             const gJson: any = await gRes.json();
                             const rawText = gJson?.candidates?.[0]?.content?.parts?.[0]?.text || '';
                             const parsed = JSON.parse(rawText);
-                            const docType = (['reprocann', 'consentimiento', 'constancia_tramite', 'dni', 'receta'].includes(parsed?.document_type)
+                            const hasRepHdr = Boolean(parsed?.has_reprocann_header);
+                            const hasConsHdr = Boolean(parsed?.has_consentimiento_header);
+                            let docType = (['reprocann', 'consentimiento', 'constancia_tramite', 'dni', 'receta'].includes(parsed?.document_type)
                                 ? parsed.document_type
                                 : 'desconocido') as any;
+                            const extraWarnings: string[] = [];
+                            if (hasRepHdr && hasConsHdr) {
+                                docType = 'desconocido';
+                                extraWarnings.push('Conflicto de clasificación documental en encabezados; requiere revisión manual.');
+                            } else if (docType === 'consentimiento' && hasRepHdr && !hasConsHdr) {
+                                docType = 'reprocann';
+                            }
                             const cleanDoc = sanitizeLocalDoctorName(parsed?.medico_nombre || undefined);
                             const cleanMat = sanitizeLocalMatricula(parsed?.medico_matricula || undefined);
-                            const cleanDiag = sanitizeDiagnosis(parsed?.diagnostico || undefined);
+                            const diagMeta = sanitizeDiagnosisWithMeta(parsed?.diagnostico || undefined);
+                            const cleanDiag = diagMeta.value;
+                            const isDiagIncomplete = diagMeta.truncated || Boolean(parsed?.diagnostico_incompleto);
+                            if (isDiagIncomplete) {
+                                extraWarnings.push('Diagnóstico extenso o incompleto: verificar el texto completo en el documento original.');
+                            }
                             const normNombre = typeof parsed?.nombre === 'string' && parsed.nombre.trim() ? parsed.nombre.trim() : undefined;
                             const normApellido = typeof parsed?.apellido === 'string' && parsed.apellido.trim() ? parsed.apellido.trim() : undefined;
                             const normDni = normalizeDni(parsed?.dni) || undefined;
@@ -406,7 +421,9 @@ export async function POST(req: NextRequest) {
                                     pages: diagPages.length > 0 ? diagPages : [firstP],
                                     reviewStatus: 'pending_review',
                                     requiresReview: true,
-                                    warnings: ['Pendiente de validación médica'],
+                                    warnings: isDiagIncomplete
+                                        ? ['Pendiente de validación médica', 'Extracción incompleta: diagnóstico extenso o cortado en documento']
+                                        : ['Pendiente de validación médica'],
                                 };
                             }
 
@@ -433,7 +450,10 @@ export async function POST(req: NextRequest) {
                                 isLegible: isLegibleResult,
                                 extractionSource: 'agent_core_gemini',
                                 sourceDescription: `Gemini Vision Read-Only (${usedGeminiModel})`,
-                                warnings: ['Extracción visual asistida (solo lectura). Requiere validación humana obligatoria.'],
+                                warnings: [
+                                    'Extracción visual asistida (solo lectura). Requiere validación humana obligatoria.',
+                                    ...extraWarnings,
+                                ],
                                 errors: [],
                                 humanValidated: false,
                                 totalPages: detectedPages,
