@@ -8,7 +8,7 @@ import { Save, RefreshCw, AlertCircle, CheckCircle2 } from 'lucide-react';
 import { toast } from 'sonner';
 
 export default function ConfiguracionPage() {
-    const { user, loading: authLoading } = useAuth();
+    const { user, session, loading: authLoading } = useAuth();
     const router = useRouter();
     const [configs, setConfigs] = useState<Record<string, any>>({
         aporte_por_gramo: 10000,
@@ -20,6 +20,9 @@ export default function ConfiguracionPage() {
         limite_transitorio_inicio: '',
         limite_transitorio_fin: ''
     });
+    const [initialGeneralLimit, setInitialGeneralLimit] = useState<number>(40);
+    const [bulkApplyMode, setBulkApplyMode] = useState<'general_only' | 'apply_to_all'>('general_only');
+    const [bulkPreview, setBulkPreview] = useState<{ totalSocios: number; individualCount: number; inheritedCount: number } | null>(null);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
     const [message, setMessage] = useState<{ type: 'success' | 'error', text: string } | null>(null);
@@ -38,9 +41,28 @@ export default function ConfiguracionPage() {
     const fetchConfigs = async () => {
         setLoading(true);
         try {
-            const data = await StoreService.getGlobalConfigs();
-            if (Object.keys(data).length > 0) {
-                setConfigs(prev => ({ ...prev, ...data }));
+            const headers: Record<string, string> = {};
+            if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
+            const res = await fetch('/api/admin/configuracion', { headers, credentials: 'include' });
+            if (res.ok) {
+                const payload = await res.json();
+                if (payload?.configs && Object.keys(payload.configs).length > 0) {
+                    setConfigs(prev => ({ ...prev, ...payload.configs }));
+                    if (payload.configs.limite_gramos_max !== undefined) {
+                        setInitialGeneralLimit(Number(payload.configs.limite_gramos_max));
+                    }
+                }
+                if (payload?.bulkPreview) {
+                    setBulkPreview(payload.bulkPreview);
+                }
+            } else {
+                const data = await StoreService.getGlobalConfigs();
+                if (Object.keys(data).length > 0) {
+                    setConfigs(prev => ({ ...prev, ...data }));
+                    if ((data as any).limite_gramos_max !== undefined) {
+                        setInitialGeneralLimit(Number((data as any).limite_gramos_max));
+                    }
+                }
             }
         } catch (e) {
             console.error(e);
@@ -76,10 +98,29 @@ export default function ConfiguracionPage() {
                 throw new Error('La fecha de inicio del límite transitorio no puede ser posterior a la fecha de fin.');
             }
 
+            if (bulkApplyMode === 'apply_to_all') {
+                const total = bulkPreview?.totalSocios ?? 0;
+                const indiv = bulkPreview?.individualCount ?? 0;
+                const confirmed = window.confirm(
+                    `Confirmar aplicación masiva del límite general (${maxG} g):\n\n` +
+                    `• Total de socios en padrón: ${total}\n` +
+                    `• Excepciones individuales que serán reemplazadas por el límite general: ${indiv}\n\n` +
+                    `Esta acción no altera el historial de dispensas pasadas. ¿Deseás continuar?`
+                );
+                if (!confirmed) {
+                    setSaving(false);
+                    return;
+                }
+            }
+
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
+
             const res = await fetch('/api/admin/configuracion', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ configs }),
+                headers,
+                credentials: 'include',
+                body: JSON.stringify({ configs, bulkApplyGeneralLimit: bulkApplyMode }),
             });
             const data = await res.json().catch(() => ({}));
             if (!res.ok) {
@@ -87,9 +128,19 @@ export default function ConfiguracionPage() {
             }
             if (data.configs) {
                 setConfigs(prev => ({ ...prev, ...data.configs }));
+                if (data.configs.limite_gramos_max !== undefined) {
+                    setInitialGeneralLimit(Number(data.configs.limite_gramos_max));
+                }
             }
-            setMessage({ type: 'success', text: 'Configuración guardada correctamente.' });
-            toast.success('Configuración guardada correctamente.');
+            if (bulkApplyMode === 'apply_to_all') {
+                setBulkApplyMode('general_only');
+                await fetchConfigs();
+            }
+            const bulkMsg = data?.bulkResult?.applyMode === 'apply_to_all'
+                ? ` Límite general aplicado a todos los socios (${data.bulkResult.replacedIndividualCount} excepciones individuales reemplazadas).`
+                : '';
+            setMessage({ type: 'success', text: `Configuración guardada correctamente.${bulkMsg}` });
+            toast.success(`Configuración guardada correctamente.${bulkMsg}`);
         } catch (e: any) {
             console.error("Error saving global configs:", e);
             const errText = e.message || 'Error al guardar la configuración.';
@@ -178,6 +229,35 @@ export default function ConfiguracionPage() {
                                     className="w-full p-3 rounded-lg border border-input bg-background focus:ring-2 focus:ring-primary focus:outline-none transition-all"
                                     min="1"
                                 />
+                                <div className="mt-3 p-3 rounded-lg border border-border bg-muted/30 space-y-2 text-xs">
+                                    <div className="font-semibold text-foreground">
+                                        Alcance del límite general {Number(configs.limite_gramos_max) !== initialGeneralLimit ? `(cambio de ${initialGeneralLimit} g → ${configs.limite_gramos_max} g)` : ''}
+                                    </div>
+                                    <label className="flex items-start gap-2 cursor-pointer">
+                                        <input
+                                            type="radio"
+                                            name="bulkApplyMode"
+                                            checked={bulkApplyMode === 'general_only'}
+                                            onChange={() => setBulkApplyMode('general_only')}
+                                            className="mt-0.5"
+                                        />
+                                        <span>
+                                            <strong>Solo cambiar límite general:</strong> actualiza el valor predeterminado y conserva las {bulkPreview?.individualCount ?? 0} excepciones individuales existentes.
+                                        </span>
+                                    </label>
+                                    <label className="flex items-start gap-2 cursor-pointer">
+                                        <input
+                                            type="radio"
+                                            name="bulkApplyMode"
+                                            checked={bulkApplyMode === 'apply_to_all'}
+                                            onChange={() => setBulkApplyMode('apply_to_all')}
+                                            className="mt-0.5"
+                                        />
+                                        <span>
+                                            <strong>Aplicar a todos:</strong> establece {configs.limite_gramos_max} g para todos los socios ({bulkPreview?.totalSocios ?? 0} en padrón), reemplazando las {bulkPreview?.individualCount ?? 0} excepciones individuales.
+                                        </span>
+                                    </label>
+                                </div>
                             </div>
                             <div>
                                 <label className="block text-sm font-medium mb-2">Límite mensual predeterminado para nuevos socios (gramos)</label>

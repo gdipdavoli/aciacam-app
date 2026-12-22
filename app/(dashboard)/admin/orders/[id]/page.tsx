@@ -11,6 +11,7 @@ import { getStatusLabel, getNextStatusOptions, isFinalStatus, getQuickDeliveryTa
 import { NotificationService } from '@/services/notificationService';
 import PaymentRegistrationModal from '@/app/components/admin/PaymentRegistrationModal';
 import { isOilProduct, resolveOrderTotal } from '@/app/lib/order-pricing';
+import { extractOrderDispensationUnits, MonthlyDispensationSummary } from '@/app/lib/monthly-dispensation';
 
 export default function OrderDetailsPage() {
     const { user, session, loading: authLoading } = useAuth();
@@ -32,6 +33,32 @@ export default function OrderDetailsPage() {
     // Confirmation State
     const [pendingStatus, setPendingStatus] = useState<string | null>(searchParams?.get('pendingStatus') || null);
     const [regDetails, setRegDetails] = useState<any>(null);
+    const [monthlySummary, setMonthlySummary] = useState<MonthlyDispensationSummary | null>(null);
+    const [monthlySummaryError, setMonthlySummaryError] = useState<string | null>(null);
+
+    useEffect(() => {
+        if (!order?.socioId || !session?.access_token) return;
+        let cancelled = false;
+        fetch(`/api/socios/${order.socioId}/monthly-dispensation`, {
+            headers: { Authorization: `Bearer ${session.access_token}` },
+            credentials: 'include',
+        })
+            .then(async (r) => {
+                const d = await r.json().catch(() => null);
+                if (!r.ok || !d) throw new Error(d?.error || 'Error al consultar consumo mensual.');
+                return d as MonthlyDispensationSummary;
+            })
+            .then((d) => {
+                if (!cancelled) {
+                    setMonthlySummary(d);
+                    setMonthlySummaryError(null);
+                }
+            })
+            .catch((e: any) => {
+                if (!cancelled) setMonthlySummaryError(e?.message || 'Error al consultar consumo mensual.');
+            });
+        return () => { cancelled = true; };
+    }, [order?.socioId, session?.access_token]);
 
     useEffect(() => {
         if (!order?.id || !(order as any).regularizado_fisicamente || String(user?.rol || '').toLowerCase() !== 'admin') {
@@ -211,12 +238,16 @@ export default function OrderDetailsPage() {
     };
 
     const saveOrderChanges = async () => {
-        if (order) {
-            await StoreService.updatePedidoItems(order.id, editedItems);
-            setOrder({ ...order, items: editedItems });
+        if (!order) return;
+        try {
+            const res = await StoreService.updatePedidoItems(order.id, editedItems);
+            setOrder({ ...order, items: res.items, total: res.total });
+            setEditedItems(res.items);
             setIsEditing(false);
             setShowSaveConfirm(false);
             updateUrl({ edit: null, saveConfirm: null });
+        } catch (err: any) {
+            alert(err?.message || 'Error al guardar cambios del pedido.');
         }
     };
 
@@ -652,7 +683,42 @@ export default function OrderDetailsPage() {
                                 padding: '0.75rem 0'
                             }}>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                                    {isEditing && (
+                                    <div style={{ marginTop: '0.75rem', paddingTop: '0.75rem', borderTop: '1px solid hsl(var(--border))', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.95rem' }}>
+                        <span style={{ color: 'hsl(var(--muted-foreground))', fontWeight: 500 }}>Aporte total del pedido:</span>
+                        <strong style={{ fontSize: '1.05rem', color: 'hsl(var(--primary))' }}>
+                            ${Number(order.total || 0).toLocaleString('es-AR')}
+                        </strong>
+                    </div>
+
+                    {monthlySummary && (() => {
+                        const prodMap = new Map(allProducts.map(p => [p.id, p]));
+                        const currentOrderGrams = extractOrderDispensationUnits(order.items, prodMap).flowerGrams;
+                        const editedOrderGrams = extractOrderDispensationUnits(isEditing ? editedItems : order.items, prodMap).flowerGrams;
+                        const isTerminalOrder = isFinalStatus(order.estado);
+                        const otherPendingGrams = isTerminalOrder
+                            ? monthlySummary.pendingGrams
+                            : Math.max(0, Number((monthlySummary.pendingGrams - currentOrderGrams).toFixed(2)));
+                        const netAvailable = Math.max(
+                            0,
+                            Number((monthlySummary.limitGrams - monthlySummary.dispensedGrams - otherPendingGrams - (isTerminalOrder ? 0 : editedOrderGrams)).toFixed(2))
+                        );
+                        return (
+                            <div style={{ marginTop: '0.75rem', padding: '0.75rem', borderRadius: 'var(--radius)', backgroundColor: 'hsl(var(--muted) / 0.45)', border: '1px solid hsl(var(--border))', fontSize: '0.8rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: '0.5rem' }}>
+                                <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Límite efectivo</span><strong>{monthlySummary.limitGrams} g</strong></div>
+                                <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Dispensado mes</span><strong>{monthlySummary.dispensedGrams} g</strong></div>
+                                <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Otros pendientes</span><strong>{otherPendingGrams} g</strong></div>
+                                <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Este pedido</span><strong>{editedOrderGrams} g</strong></div>
+                                <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Disponible neto</span><strong>{netAvailable} g</strong></div>
+                            </div>
+                        );
+                    })()}
+                    {monthlySummaryError && (
+                        <div style={{ marginTop: '0.5rem', fontSize: '0.78rem', color: '#b91c1c' }}>
+                            {monthlySummaryError}
+                        </div>
+                    )}
+
+                    {isEditing && (
                                         <button
                                             onClick={() => deleteItem(idx)}
                                             style={{ color: 'red', background: 'none', border: 'none', cursor: 'pointer', padding: '0 0.5rem' }}
@@ -678,6 +744,41 @@ export default function OrderDetailsPage() {
                             </li>
                         ))}
                     </ul>
+
+                    <div style={{ marginTop: '0.75rem', paddingTop: '0.75rem', borderTop: '1px solid hsl(var(--border))', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.95rem' }}>
+                        <span style={{ color: 'hsl(var(--muted-foreground))', fontWeight: 500 }}>Aporte total del pedido:</span>
+                        <strong style={{ fontSize: '1.05rem', color: 'hsl(var(--primary))' }}>
+                            ${Number(order.total || 0).toLocaleString('es-AR')}
+                        </strong>
+                    </div>
+
+                    {monthlySummary && (() => {
+                        const prodMap = new Map(allProducts.map(p => [p.id, p]));
+                        const currentOrderGrams = extractOrderDispensationUnits(order.items, prodMap).flowerGrams;
+                        const editedOrderGrams = extractOrderDispensationUnits(isEditing ? editedItems : order.items, prodMap).flowerGrams;
+                        const isTerminalOrder = isFinalStatus(order.estado);
+                        const otherPendingGrams = isTerminalOrder
+                            ? monthlySummary.pendingGrams
+                            : Math.max(0, Number((monthlySummary.pendingGrams - currentOrderGrams).toFixed(2)));
+                        const netAvailable = Math.max(
+                            0,
+                            Number((monthlySummary.limitGrams - monthlySummary.dispensedGrams - otherPendingGrams - (isTerminalOrder ? 0 : editedOrderGrams)).toFixed(2))
+                        );
+                        return (
+                            <div style={{ marginTop: '0.75rem', padding: '0.75rem', borderRadius: 'var(--radius)', backgroundColor: 'hsl(var(--muted) / 0.45)', border: '1px solid hsl(var(--border))', fontSize: '0.8rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: '0.5rem' }}>
+                                <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Límite efectivo</span><strong>{monthlySummary.limitGrams} g</strong></div>
+                                <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Dispensado mes</span><strong>{monthlySummary.dispensedGrams} g</strong></div>
+                                <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Otros pendientes</span><strong>{otherPendingGrams} g</strong></div>
+                                <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Este pedido</span><strong>{editedOrderGrams} g</strong></div>
+                                <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Disponible neto</span><strong>{netAvailable} g</strong></div>
+                            </div>
+                        );
+                    })()}
+                    {monthlySummaryError && (
+                        <div style={{ marginTop: '0.5rem', fontSize: '0.78rem', color: '#b91c1c' }}>
+                            {monthlySummaryError}
+                        </div>
+                    )}
 
                     {isEditing && (
                         <div style={{ marginTop: '1rem', borderTop: '1px dashed hsl(var(--border))', paddingTop: '1rem' }}>

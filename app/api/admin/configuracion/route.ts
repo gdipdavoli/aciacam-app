@@ -29,6 +29,45 @@ function isValidIsoDate(val: string): boolean {
     return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === val;
 }
 
+export async function GET(request: Request) {
+    try {
+        const access = await requireStaff(request, supabaseAdmin);
+        if (access.response || !access.user) {
+            return access.response || NextResponse.json({ error: 'No autorizado' }, { status: 401 });
+        }
+
+        const [{ data: rows, error: cfgErr }, { data: sociosRows, error: socErr }] = await Promise.all([
+            supabaseAdmin.from('global_configs').select('key, value'),
+            supabaseAdmin.from('socios').select('id, limite_mensual_modo, limite_mensual_gramos'),
+        ]);
+
+        if (cfgErr || socErr) {
+            return NextResponse.json({ error: 'Error consultando configuración o padrón de socios' }, { status: 500 });
+        }
+
+        const configs: Record<string, any> = {};
+        for (const r of rows || []) {
+            configs[r.key] = r.value;
+        }
+
+        const allSocios = sociosRows || [];
+        const individualCount = allSocios.filter(
+            (s: any) => s.limite_mensual_modo === 'individual' || (s.limite_mensual_gramos !== null && s.limite_mensual_gramos !== undefined)
+        ).length;
+
+        return NextResponse.json({
+            configs,
+            bulkPreview: {
+                totalSocios: allSocios.length,
+                individualCount,
+                inheritedCount: allSocios.length - individualCount,
+            },
+        });
+    } catch (e: any) {
+        return NextResponse.json({ error: e?.message || 'Error interno consultando configuración' }, { status: 500 });
+    }
+}
+
 export async function POST(request: Request) {
     try {
         const access = await requireStaff(request, supabaseAdmin);
@@ -139,11 +178,61 @@ export async function POST(request: Request) {
 
         const { data: actorSocio } = await supabaseAdmin
             .from('socios')
-            .select('id')
+            .select('id, rol, status')
             .eq('auth_user_id', access.user.id)
             .maybeSingle();
 
+        const bulkApplyGeneralLimit = body.bulkApplyGeneralLimit === 'apply_to_all' ? 'apply_to_all' : 'general_only';
+        let affectedIndividualSocios: Array<{ id: string; previous_modo: string | null; previous_gramos: number | null }> = [];
+        let totalSociosCount = 0;
+
+        if (bulkApplyGeneralLimit === 'apply_to_all' && 'limite_gramos_max' in normalizedToWrite) {
+            if (!actorSocio || String(actorSocio.rol || '').trim().toLowerCase() !== 'admin' || String(actorSocio.status || '').trim().toLowerCase() !== 'active') {
+                return NextResponse.json(
+                    { error: 'Solo un administrador activo puede aplicar masivamente el límite general a todos los socios.' },
+                    { status: 403 }
+                );
+            }
+
+            const [{ count: totalCount }, { data: indivRows, error: indivErr }] = await Promise.all([
+                supabaseAdmin.from('socios').select('id', { count: 'exact', head: true }),
+                supabaseAdmin
+                    .from('socios')
+                    .select('id, limite_mensual_modo, limite_mensual_gramos')
+                    .or('limite_mensual_modo.eq.individual,limite_mensual_gramos.not.is.null'),
+            ]);
+
+            if (indivErr) {
+                return NextResponse.json({ error: 'Error consultando límites individuales para aplicación masiva.' }, { status: 500 });
+            }
+
+            totalSociosCount = totalCount || 0;
+            affectedIndividualSocios = (indivRows || []).map((s: any) => ({
+                id: s.id,
+                previous_modo: s.limite_mensual_modo ?? null,
+                previous_gramos: s.limite_mensual_gramos ?? null,
+            }));
+
+            if (affectedIndividualSocios.length > 0) {
+                const { error: bulkErr } = await supabaseAdmin
+                    .from('socios')
+                    .update({
+                        limite_mensual_modo: 'general',
+                        limite_mensual_gramos: null,
+                        limite_mensual_motivo: `Aplicación masiva de límite general (${limiteMax} g)`,
+                        limite_mensual_actualizado_at: nowIso,
+                        limite_mensual_actualizado_por: actorSocio.id,
+                    })
+                    .in('id', affectedIndividualSocios.map(s => s.id));
+
+                if (bulkErr) {
+                    return NextResponse.json({ error: bulkErr.message || 'Error aplicando límite general a socios individuales.' }, { status: 500 });
+                }
+            }
+        }
+
         const { error: auditErr } = await supabaseAdmin.from('audit_logs').insert({
+            user_id: access.user.id,
             actor_socio_id: actorSocio?.id || null,
             action: 'UPDATE_GLOBAL_CONFIG',
             entity_type: 'GLOBAL_CONFIG',
@@ -152,6 +241,11 @@ export async function POST(request: Request) {
                 previous: Object.fromEntries(Object.keys(normalizedToWrite).map(k => [k, previousMap[k] ?? null])),
                 next: normalizedToWrite,
                 updated_keys: Object.keys(normalizedToWrite),
+                apply_mode: bulkApplyGeneralLimit,
+                affected_socios_total: bulkApplyGeneralLimit === 'apply_to_all' ? totalSociosCount : undefined,
+                replaced_individual_count: bulkApplyGeneralLimit === 'apply_to_all' ? affectedIndividualSocios.length : 0,
+                replaced_individual_socios: bulkApplyGeneralLimit === 'apply_to_all' ? affectedIndividualSocios.slice(0, 500) : undefined,
+                applied_at: nowIso,
             },
         });
         if (auditErr) {
@@ -161,6 +255,11 @@ export async function POST(request: Request) {
         return NextResponse.json({
             success: true,
             configs: { ...previousMap, ...normalizedToWrite },
+            bulkResult: {
+                applyMode: bulkApplyGeneralLimit,
+                totalSocios: totalSociosCount,
+                replacedIndividualCount: affectedIndividualSocios.length,
+            },
         });
     } catch (e: any) {
         return NextResponse.json({ error: e?.message || 'Error interno al guardar configuración' }, { status: 500 });

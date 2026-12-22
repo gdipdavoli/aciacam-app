@@ -1045,30 +1045,42 @@ export const StoreService = {
         }
     },
 
-    updatePedidoItems: async (pedidoId: string, items: OrderItem[]): Promise<void> => {
-        if (!supabase) return;
-
-        const { data: currentOrder, error: checkErr } = await supabase
-            .from('pedidos')
-            .select('estado')
-            .eq('id', pedidoId)
-            .single();
-
-        if (checkErr || !currentOrder) {
-            throw new Error("No se pudo cargar la información del pedido para actualizar sus ítems.");
+    updatePedidoItems: async (pedidoId: string, items: OrderItem[]): Promise<{
+        items: OrderItem[];
+        total: number;
+        previousTotal: number;
+        pagosSum: number;
+        saldoPendiente: number;
+    }> => {
+        if (!supabase) {
+            throw new Error('Supabase no inicializado.');
         }
 
-        const TERMINAL_STATES: Pedido['estado'][] = ['cancelado', 'entregado', 'retirado'];
-        if (TERMINAL_STATES.includes(currentOrder.estado)) {
-            throw new Error(`Operación inválida: No se pueden modificar los ítems de un pedido en estado terminal '${currentOrder.estado}'.`);
+        const { data: { session } } = await supabase.auth.getSession();
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (session?.access_token) {
+            headers['Authorization'] = `Bearer ${session.access_token}`;
         }
 
-        const { error } = await supabase
-            .from('pedidos')
-            .update({ items: items }) // JSONB Update
-            .eq('id', pedidoId);
+        const res = await fetch(`/api/admin/pedidos/${pedidoId}/items`, {
+            method: 'PATCH',
+            headers,
+            credentials: 'include',
+            body: JSON.stringify({ items }),
+        });
 
-        if (error) throw error;
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            throw new Error(payload?.error || 'Error al actualizar los ítems del pedido.');
+        }
+
+        return {
+            items: payload.items || items,
+            total: Number(payload.newTotal ?? 0),
+            previousTotal: Number(payload.previousTotal ?? 0),
+            pagosSum: Number(payload.pagosSum ?? 0),
+            saldoPendiente: Number(payload.saldoPendiente ?? 0),
+        };
     },
 
     updatePedidoDelivery: async (pedidoId: string, deliveryInfo: { entrega_estimada?: string }): Promise<void> => {

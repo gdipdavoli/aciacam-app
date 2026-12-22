@@ -8,6 +8,7 @@ import { Socio, Producto, OrderType, OrderItem, Pedido } from '@/types';
 import { ArrowLeft } from 'lucide-react';
 import { SlotSelector } from '@/app/components/SlotSelector';
 import PaymentRegistrationModal from '@/app/components/admin/PaymentRegistrationModal';
+import { extractOrderDispensationUnits, MonthlyDispensationSummary } from '@/app/lib/monthly-dispensation';
 
 function toArgentinaDateKey(input: string): string {
     if (!input) return '';
@@ -75,6 +76,9 @@ function NewDispenseForm() {
     const [reprocannAckEvidence, setReprocannAckEvidence] = useState('');
     const [savingReprocannAck, setSavingReprocannAck] = useState(false);
     const [reprocannAckDone, setReprocannAckDone] = useState(false);
+    const [monthlySummary, setMonthlySummary] = useState<MonthlyDispensationSummary | null>(null);
+    const [monthlySummaryError, setMonthlySummaryError] = useState<string | null>(null);
+    const [loadingMonthlySummary, setLoadingMonthlySummary] = useState(false);
     const createIdempotencyKeyRef = useRef<string | null>(null);
     const createdOrderRef = useRef<Pedido | null>(null);
 
@@ -114,6 +118,7 @@ function NewDispenseForm() {
                         setLocalidad(match.localidad || '');
                         setStep(2);
                         void loadEligibility(match.id);
+                        void loadMonthlySummary(match.id);
                     }
                 }
             });
@@ -142,6 +147,29 @@ function NewDispenseForm() {
         }
     };
 
+    const loadMonthlySummary = async (socioId: string) => {
+        setLoadingMonthlySummary(true);
+        setMonthlySummaryError(null);
+        try {
+            const headers: Record<string, string> = {};
+            if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
+            const res = await fetch(`/api/socios/${socioId}/monthly-dispensation`, {
+                headers,
+                credentials: 'include',
+            });
+            const data = await res.json().catch(() => null);
+            if (!res.ok || !data || typeof data.limitGrams !== 'number') {
+                throw new Error(data?.error || 'No se pudo consultar el consumo mensual del socio.');
+            }
+            setMonthlySummary(data as MonthlyDispensationSummary);
+        } catch (err: any) {
+            setMonthlySummary(null);
+            setMonthlySummaryError(err?.message || 'No se pudo consultar el consumo mensual del socio.');
+        } finally {
+            setLoadingMonthlySummary(false);
+        }
+    };
+
     const handleSelectSocio = (s: Socio) => {
         resetTransactionRefs();
         setSelectedSocio(s);
@@ -153,6 +181,7 @@ function NewDispenseForm() {
         setErrorMessage(null);
         setStep(2);
         void loadEligibility(s.id);
+        void loadMonthlySummary(s.id);
     };
 
     const handleGrantException = async () => {
@@ -782,6 +811,57 @@ function NewDispenseForm() {
             {/* STEP 3: PRODUCTS */}
             {step === 3 && (
                 <div>
+                    {loadingMonthlySummary ? (
+                        <div style={{ padding: '0.75rem 1rem', backgroundColor: 'hsl(var(--muted))', borderRadius: 'var(--radius)', marginBottom: '1rem', fontSize: '0.85rem' }}>
+                            Consultando límite mensual y consumo del socio...
+                        </div>
+                    ) : monthlySummaryError ? (
+                        <div style={{ padding: '0.75rem 1rem', backgroundColor: '#fef2f2', border: '1px solid #fca5a5', color: '#991b1b', borderRadius: 'var(--radius)', marginBottom: '1rem', fontSize: '0.85rem' }}>
+                            {monthlySummaryError}
+                        </div>
+                    ) : monthlySummary && (() => {
+                        const prodMap = new Map(products.map(p => [p.id, p]));
+                        const cartGrams = extractOrderDispensationUnits(buildOrderItems(), prodMap).flowerGrams;
+                        const currentPendingGrams = pendingOrder ? extractOrderDispensationUnits(pendingOrder.items, prodMap).flowerGrams : 0;
+                        const otherPendingGrams = Math.max(0, Number((monthlySummary.pendingGrams - currentPendingGrams).toFixed(2)));
+                        const remainingAfterDispensed = Math.max(0, Number((monthlySummary.limitGrams - monthlySummary.dispensedGrams).toFixed(2)));
+                        const netAvailable = Math.max(0, Number((monthlySummary.limitGrams - monthlySummary.dispensedGrams - otherPendingGrams - cartGrams).toFixed(2)));
+                        const exceedsOrdinary = monthlySummary.dispensedGrams + cartGrams > monthlySummary.limitGrams;
+                        const modeLabel = monthlySummary.limitResolution.source === 'transitory'
+                            ? 'Límite transitorio'
+                            : monthlySummary.limitResolution.limitMode === 'individual'
+                            ? 'Límite individual'
+                            : 'Límite general';
+                        return (
+                            <div style={{
+                                padding: '1rem',
+                                borderRadius: 'var(--radius)',
+                                marginBottom: '1.25rem',
+                                border: exceedsOrdinary ? '1px solid #f59e0b' : '1px solid hsl(var(--border))',
+                                backgroundColor: exceedsOrdinary ? '#fffbeb' : 'hsl(var(--muted) / 0.35)',
+                            }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                                    <strong style={{ fontSize: '0.9rem' }}>Límite Mensual del Socio ({monthlySummary.monthLabel})</strong>
+                                    <span style={{ fontSize: '0.75rem', padding: '0.15rem 0.5rem', borderRadius: '999px', backgroundColor: 'hsl(var(--primary) / 0.12)', color: 'hsl(var(--primary))', fontWeight: 600 }}>
+                                        {modeLabel}: {monthlySummary.limitGrams} g
+                                    </span>
+                                </div>
+                                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: '0.6rem', fontSize: '0.82rem' }}>
+                                    <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Límite efectivo</span><strong>{monthlySummary.limitGrams} g</strong></div>
+                                    <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Dispensado efectivo</span><strong>{monthlySummary.dispensedGrams} g</strong></div>
+                                    <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Pedidos pendientes</span><strong>{otherPendingGrams} g</strong></div>
+                                    <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Pedido actual</span><strong>{cartGrams} g</strong></div>
+                                    <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Saldo s/ pendientes</span><strong>{remainingAfterDispensed} g</strong></div>
+                                    <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Disponible neto</span><strong style={{ color: exceedsOrdinary ? '#b45309' : '#15803d' }}>{netAvailable} g</strong></div>
+                                </div>
+                                {exceedsOrdinary && (
+                                    <div style={{ marginTop: '0.75rem', fontSize: '0.8rem', color: '#92400e', backgroundColor: '#fef3c7', padding: '0.6rem 0.75rem', borderRadius: '6px' }}>
+                                        La entrega ordinaria excede el límite mensual vigente ({monthlySummary.dispensedGrams} g dispensados + {cartGrams} g pedido &gt; {monthlySummary.limitGrams} g). Si la entrega física <strong>ya ocurrió realmente</strong>, al confirmar se habilitará la regularización documental auditada para administradores.
+                                    </div>
+                                )}
+                            </div>
+                        );
+                    })()}
                     <h3 style={{ marginBottom: '1rem' }}>Seleccionar Productos</h3>
                     <div style={{ marginBottom: '2rem' }}>
                         {products.map(p => {
