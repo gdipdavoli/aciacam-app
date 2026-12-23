@@ -303,7 +303,7 @@ export default function OrderDetailsPage() {
     if (!order) return <div style={{ padding: '2rem' }}>Pedido no encontrado.</div>;
 
     const productsById = new Map(allProducts.map(p => [p.id, p]));
-    const orderTotalAporte = resolveOrderTotal(order, productsById, 10000);
+    const orderTotalAporte = resolveOrderTotal(order, productsById);
 
     return (
         <div className="max-w-4xl mx-auto pb-10 space-y-6">

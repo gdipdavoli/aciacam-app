@@ -77,7 +77,6 @@ export default function ConfiguracionPage() {
         setMessage(null);
 
         try {
-            const aporte = Number(configs.aporte_por_gramo);
             const minG = Number(configs.limite_gramos_min);
             const maxG = Number(configs.limite_gramos_max);
             const newSocioG = Number(configs.limite_gramos_nuevos_socios ?? 20);
@@ -86,7 +85,6 @@ export default function ConfiguracionPage() {
             const transInicio = String(configs.limite_transitorio_inicio || '').trim();
             const transFin = String(configs.limite_transitorio_fin || '').trim();
 
-            if (!Number.isFinite(aporte) || aporte < 0) throw new Error('El aporte por gramo debe ser mayor o igual a 0.');
             if (!Number.isFinite(minG) || minG < 0) throw new Error('El límite mínimo mensual debe ser mayor o igual a 0.');
             if (!Number.isFinite(maxG) || maxG <= 0) throw new Error('El límite máximo mensual general debe ser mayor a 0.');
             if (minG > maxG) throw new Error('El límite mínimo mensual no puede superar el límite máximo general.');
@@ -176,7 +174,7 @@ export default function ConfiguracionPage() {
 
             <form onSubmit={handleSave} className="space-y-6">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    {/* Aporte por Gramo */}
+                    {/* Aporte por Producto */}
                     <div className="bg-card p-6 rounded-xl border border-border shadow-sm space-y-4">
                         <div className="flex items-center gap-3 text-primary">
                             <div className="p-2 bg-primary/10 rounded-lg">
@@ -184,18 +182,13 @@ export default function ConfiguracionPage() {
                             </div>
                             <h3 className="font-bold text-lg">Aporte Económico</h3>
                         </div>
-                        
-                        <div>
-                            <label className="block text-sm font-medium mb-2">Valor de aporte por gramo ($)</label>
-                            <input
-                                type="number"
-                                value={configs.aporte_por_gramo}
-                                onChange={(e) => handleChange('aporte_por_gramo', e.target.value)}
-                                className="w-full p-3 rounded-lg border border-input bg-background focus:ring-2 focus:ring-primary focus:outline-none transition-all"
-                                min="0"
-                            />
-                            <p className="mt-2 text-xs text-muted-foreground">
-                                Este valor se utiliza para calcular el "Aporte estimado" en la solicitud mensual del socio.
+
+                        <div className="p-4 rounded-lg border border-border bg-muted/30 text-sm space-y-2">
+                            <p className="font-semibold text-foreground">
+                                Aportes configurados individualmente por producto
+                            </p>
+                            <p className="text-xs text-muted-foreground leading-relaxed">
+                                El sistema de aportes ya no utiliza un valor general por gramo. Cada producto define su propio importe individual según su tipo, presentación y características desde el catálogo de Productos.
                             </p>
                         </div>
                     </div>

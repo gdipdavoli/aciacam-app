@@ -441,14 +441,14 @@ export default function EditProductPage() {
 
                     <div>
                         <label className="block text-sm font-medium mb-1">
-                            {formData.tipo === 'gotero' ? 'Aporte por unidad / frasco (ARS) *' : 'Aporte fijo por presentación (ARS, opcional)'}
+                            {formData.tipo === 'gotero' ? 'Aporte por unidad / frasco (ARS) *' : 'Aporte individual del producto (ARS) *'}
                         </label>
                         <input
                             type="number"
-                            required={formData.tipo === 'gotero'}
+                            required
                             min="0"
                             step="100"
-                            placeholder={formData.tipo === 'gotero' ? 'Ej: 25000' : 'Ej: 65000 (si vacío, usa gr × valor global)'}
+                            placeholder={formData.tipo === 'gotero' ? 'Ej: 25000' : 'Ej: 65000'}
                             className="w-full p-2 border rounded-md bg-background text-foreground"
                             value={formData.aporte_unidad !== undefined && formData.aporte_unidad !== null ? formData.aporte_unidad.toString() : ''}
                             onChange={e => {
@@ -462,7 +462,7 @@ export default function EditProductPage() {
                         <p className="text-xs text-muted-foreground mt-1">
                             {formData.tipo === 'gotero'
                                 ? 'Para aceites/goteros se calcula por frasco, independiente del peso en gramos.'
-                                : 'Si se informa, aplica un aporte fijo para esta presentación (ej. 5 g: $65.000, 10 g: $125.000) manteniendo el stock en gramos.'}
+                                : 'Cada producto utiliza exclusivamente su aporte individual configurado (ej. 5 g: $65.000, 10 g: $125.000).'}
                         </p>
                     </div>
 

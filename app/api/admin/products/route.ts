@@ -44,6 +44,13 @@ export async function POST(request: NextRequest) {
                 ? Number(body.aporte_unidad)
                 : null;
 
+        if (aporteUnidad === null || !Number.isFinite(aporteUnidad) || aporteUnidad < 0) {
+            return NextResponse.json(
+                { error: 'El aporte individual del producto es obligatorio y debe ser un número mayor o igual a 0.' },
+                { status: 400 }
+            );
+        }
+
         const insertRow: Record<string, any> = {
             nombre,
             tipo: String(body.tipo || 'flor').trim(),

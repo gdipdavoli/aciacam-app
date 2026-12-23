@@ -10,7 +10,7 @@ import { Trash2, Plus, Minus, MapPin, CheckCircle, Navigation } from 'lucide-rea
 import { SlotSelector } from '@/app/components/SlotSelector';
 import MonthlyDispensationCard from '@/app/components/socio/MonthlyDispensationCard';
 import { toast } from 'sonner';
-import { calculateCartSummary, getUnitAporte, isOilProduct } from '@/app/lib/order-pricing';
+import { calculateCartSummary, getUnitAporte, tryGetConfiguredProductAporte } from '@/app/lib/order-pricing';
 import { supabase } from '@/services/supabaseClient';
 
 export default function CheckoutPage() {
@@ -65,7 +65,6 @@ export default function CheckoutPage() {
 
     // Global Configs
     const [globalConfigs, setGlobalConfigs] = useState({
-        aporte_por_gramo: 10000,
         limite_gramos_max: 40,
         limite_gramos_min: 5
     });
@@ -172,9 +171,9 @@ export default function CheckoutPage() {
 
             const itemsWithSnapshot = items.map(item => ({
                 ...item,
-                precioUnitario: getUnitAporte(item.producto, globalConfigs.aporte_por_gramo),
+                precioUnitario: getUnitAporte(item.producto),
             }));
-            const cartSummary = calculateCartSummary(itemsWithSnapshot, globalConfigs.aporte_por_gramo);
+            const cartSummary = calculateCartSummary(itemsWithSnapshot);
 
             const createdOrder = await StoreService.createPedido(user.id, itemsWithSnapshot, orderType, {
                 observaciones: finalObservaciones,
@@ -575,7 +574,15 @@ export default function CheckoutPage() {
                     </ul>
                     <div style={{ borderTop: '1px solid hsl(var(--border))', paddingTop: '1rem' }}>
                         {(() => {
-                            const summary = calculateCartSummary(items, globalConfigs.aporte_por_gramo);
+                            const missingProd = items.find(it => tryGetConfiguredProductAporte(it.producto) === null);
+                            if (missingProd) {
+                                return (
+                                    <div style={{ padding: '0.75rem', borderRadius: '6px', backgroundColor: '#fef2f2', border: '1px solid #fca5a5', color: '#991b1b', fontSize: '0.85rem' }}>
+                                        Error de configuración: el producto &ldquo;{missingProd.producto?.nombre}&rdquo; no tiene configurado su aporte individual.
+                                    </div>
+                                );
+                            }
+                            const summary = calculateCartSummary(items);
                             return (
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                                     {summary.floresGramos > 0 && (

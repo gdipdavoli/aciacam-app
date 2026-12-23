@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { requireStaff } from '@/app/lib/api-auth';
 import { createClientServer } from '@/app/lib/supabase/server';
-import { getUnitAporte } from '@/app/lib/order-pricing';
+import { tryGetConfiguredProductAporte } from '@/app/lib/order-pricing';
 
 export const runtime = 'nodejs';
 
@@ -53,15 +53,10 @@ export async function PATCH(
             );
         }
 
-        const [{ data: products, error: prodErr }, { data: cfgRow }, { data: pagos }] = await Promise.all([
+        const [{ data: products, error: prodErr }, { data: pagos }] = await Promise.all([
             supabaseAdmin
                 .from('products')
                 .select('*'),
-            supabaseAdmin
-                .from('global_configs')
-                .select('value')
-                .eq('key', 'aporte_por_gramo')
-                .maybeSingle(),
             supabaseAdmin
                 .from('pagos')
                 .select('id, monto')
@@ -72,8 +67,6 @@ export async function PATCH(
             return NextResponse.json({ error: 'No se pudo cargar el catálogo de productos.' }, { status: 500 });
         }
 
-        const parsedRate = Number(cfgRow?.value ?? 10000);
-        const aportePorGramo = Number.isFinite(parsedRate) && parsedRate >= 0 ? parsedRate : 10000;
         const productsById = new Map<string, any>();
         for (const p of products) {
             productsById.set(p.id, p);
@@ -94,7 +87,13 @@ export async function PATCH(
                 return NextResponse.json({ error: `Producto no encontrado en catálogo (${productoId}).` }, { status: 404 });
             }
 
-            const unitAporte = getUnitAporte(prod, aportePorGramo);
+            const unitAporte = tryGetConfiguredProductAporte(prod);
+            if (unitAporte === null) {
+                return NextResponse.json(
+                    { error: `Error de configuración: el producto "${prod.nombre}" no tiene configurado su aporte individual.` },
+                    { status: 422 }
+                );
+            }
             newTotal += unitAporte * cantidad;
 
             normalizedItems.push({

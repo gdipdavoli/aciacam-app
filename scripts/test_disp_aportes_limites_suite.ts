@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
+import { getConfiguredProductAporte, resolveOrderTotal, tryGetConfiguredProductAporte } from '../app/lib/order-pricing';
 
 function loadIntegrationEnv(): Record<string, string> {
   const candidates = [
@@ -97,29 +98,46 @@ async function main() {
     const { data: stfSignIn } = await sbStf.auth.signInWithPassword({ email: staffEmail, password: staffPass });
     const stfToken = stfSignIn.session!.access_token;
 
-    const { data: cfgAporte } = await sb.from('global_configs').select('value').eq('key', 'aporte_por_gramo').maybeSingle();
-    const aporteRate = Number(cfgAporte?.value ?? 10000);
+    // Unit checks for individual product pricing (no per-gram fallback)
+    assert.equal(getConfiguredProductAporte({ nombre: 'Flor 5G', tipo: 'flor', peso_gramos: 5, aporte_unidad: 65000 }), 65000);
+    assert.equal(getConfiguredProductAporte({ nombre: 'Gotero', tipo: 'gotero', peso_gramos: 0, aporte_unidad: 25000 }), 25000);
+    assert.equal(tryGetConfiguredProductAporte({ nombre: 'Sin Aporte', tipo: 'flor', peso_gramos: 10, aporte_unidad: null, precio: 0 }), null);
+    assert.throws(
+      () => getConfiguredProductAporte({ nombre: 'Sin Aporte', tipo: 'flor', peso_gramos: 10, aporte_unidad: null, precio: 0 }),
+      /Error de configuración/
+    );
+    assert.equal(
+      resolveOrderTotal({ total: 80000, items: [{ productoId: 'x', cantidad: 1 }] }, new Map()),
+      80000,
+      'Debe preservar total histórico de pedidos existentes'
+    );
 
-    // Create 3 synthetic products: Flor 5g, Flor 10g, Gotero
+    const expected5 = 65000;
+    const expected10 = 125000;
+    const expectedOil = 45000;
+
+    // Create 4 synthetic products: Flor 5g ($65.000), Flor 10g ($125.000), Gotero ($45.000), and Unconfigured ($0/null)
     const { data: p5, error: p5Err } = await sb.from('products').insert({
       nombre: `Flor 5G ${tag}`, tipo: 'flor', categoria: 'Híbrida', descripcion: 'Test',
-      peso_gramos: 5, stock_disponible: 50, activo: true,
+      peso_gramos: 5, precio: expected5, stock_disponible: 50, activo: true,
     }).select('*').single();
     assert.ifError(p5Err);
     const { data: p10, error: p10Err } = await sb.from('products').insert({
       nombre: `Flor 10G ${tag}`, tipo: 'flor', categoria: 'Sativa', descripcion: 'Test',
-      peso_gramos: 10, stock_disponible: 50, activo: true,
+      peso_gramos: 10, precio: expected10, stock_disponible: 50, activo: true,
     }).select('*').single();
     assert.ifError(p10Err);
     const { data: pOil, error: pOilErr } = await sb.from('products').insert({
       nombre: `Gotero 30ml ${tag}`, tipo: 'gotero', categoria: 'Aceite', descripcion: 'Test',
-      peso_gramos: 0, stock_disponible: 30, activo: true,
+      peso_gramos: 0, precio: expectedOil, stock_disponible: 30, activo: true,
     }).select('*').single();
     assert.ifError(pOilErr);
-    createdProdIds.push(p5.id, p10.id, pOil.id);
-
-    const expected5 = 5 * aporteRate;
-    const expected10 = 10 * aporteRate;
+    const { data: pUnconf, error: pUnconfErr } = await sb.from('products').insert({
+      nombre: `Sin Aporte ${tag}`, tipo: 'flor', categoria: 'Híbrida', descripcion: 'Test',
+      peso_gramos: 10, precio: 0, stock_disponible: 20, activo: true,
+    }).select('*').single();
+    assert.ifError(pUnconfErr);
+    createdProdIds.push(p5.id, p10.id, pOil.id, pUnconf.id);
 
     // Create synthetic socio (general) & synthetic socio (individual 25g)
     const socioGenId = crypto.randomUUID();
@@ -187,8 +205,18 @@ async function main() {
     });
     assert.equal(rSub.status, 200);
     const dSub = await rSub.json();
-    assert.equal(dSub.newTotal, expected10);
-    assert.equal(dSub.saldoPendiente, expected10 - 30000);
+    assert.equal(dSub.newTotal, expected10 + expectedOil);
+    assert.equal(dSub.saldoPendiente, expected10 + expectedOil - 30000);
+
+    // 4) Unconfigured product (no individual aporte) must fail with 422 configuration error
+    const rUnconf = await fetch(`${BASE_URL}/api/admin/pedidos/${orderId}/items`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admToken}` },
+      body: JSON.stringify({ items: [{ productoId: pUnconf.id, cantidad: 1 }] }),
+    });
+    assert.equal(rUnconf.status, 422);
+    const dUnconf = await rUnconf.json();
+    assert.match(dUnconf.error, /Error de configuración/i);
 
     // Verify pagos count is still 1 (not duplicated)
     const { data: pagosCheck } = await sb.from('pagos').select('id, monto').eq('pedido_id', orderId);
@@ -268,7 +296,7 @@ async function main() {
 
     // Confirm historical orderId remained untouched
     const { data: ordHist } = await sb.from('pedidos').select('total, estado').eq('id', orderId).single();
-    assert.equal(Number(ordHist!.total), expected10);
+    assert.equal(Number(ordHist!.total), expected10 + expectedOil);
     assert.equal(ordHist!.estado, 'retirado');
     console.log('✓ CFG-LIM-06: Solo límite general, permiso 403 staff, aplicación masiva admin e historial intacto OK');
 

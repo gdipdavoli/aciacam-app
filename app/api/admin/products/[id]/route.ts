@@ -77,7 +77,14 @@ export async function PATCH(
         if (body.imagen !== undefined) dbUpdates.imagen = body.imagen;
         if (body.peso_gramos !== undefined) dbUpdates.peso_gramos = nextPeso;
         if (body.aporte_unidad !== undefined) {
-            dbUpdates.aporte_unidad = body.aporte_unidad === null || body.aporte_unidad === '' ? null : Number(body.aporte_unidad);
+            const parsedAporte = body.aporte_unidad === null || body.aporte_unidad === '' ? null : Number(body.aporte_unidad);
+            if (parsedAporte === null || !Number.isFinite(parsedAporte) || parsedAporte < 0) {
+                return NextResponse.json(
+                    { error: 'El aporte individual del producto es obligatorio y debe ser un número mayor o igual a 0.' },
+                    { status: 400 }
+                );
+            }
+            dbUpdates.aporte_unidad = parsedAporte;
         }
         if (body.stockDisponible !== undefined) dbUpdates.stock_disponible = Number(body.stockDisponible);
         if (body.last_audit_note !== undefined) dbUpdates.last_audit_note = body.last_audit_note;

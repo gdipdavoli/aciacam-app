@@ -2,16 +2,15 @@
  * app/lib/order-pricing.ts
  *
  * Cálculo unificado de aportes, gramos de flores y unidades de aceites/goteros.
- * - Flores: si tienen aporte_unidad configurado, usan ese aporte fijo por presentación
- *   (ej. 5 g = $65.000, 10 g = $125.000); si no, cantidad * peso_gramos * aporte_por_gramo.
- *   En ambos casos computan en floresGramos por sus gramos reales.
- * - Aceites/goteros: aporte = cantidad * aporte_unidad (o precio); independiente de peso_gramos;
- *   no contamina el contador de gramos de flores.
+ * - Todos los productos utilizan exclusivamente su aporte individual configurado
+ *   (`aporte_unidad`, o `precio > 0` en registros legados sin `aporte_unidad`).
+ * - No se utiliza `aporte_por_gramo` como criterio ni fallback de cálculo.
  * - Pedidos históricos: preserva el valor persistido en order.total o precioUnitario del ítem.
  */
 
 export interface PricingProductLike {
     id?: string;
+    nombre?: string | null;
     tipo?: string | null;
     peso_gramos?: number | null;
     aporte_unidad?: number | null;
@@ -30,39 +29,54 @@ export function isOilProduct(tipo?: string | null): boolean {
     return t === 'gotero' || t === 'aceite' || t.includes('gotero') || t.includes('aceite');
 }
 
-export function getUnitAporte(
-    product: PricingProductLike | null | undefined,
-    aportePorGramo: number
-): number {
-    if (!product) return 0;
+export function tryGetConfiguredProductAporte(
+    product: PricingProductLike | null | undefined
+): number | null {
+    if (!product) return null;
     if (product.aporte_unidad !== null && product.aporte_unidad !== undefined) {
         const unit = Number(product.aporte_unidad);
         if (Number.isFinite(unit) && unit >= 0) return unit;
     }
-    if (isOilProduct(product.tipo)) {
-        const rawUnit = product.precio ?? 0;
-        const unit = Number(rawUnit);
-        return Number.isFinite(unit) && unit >= 0 ? unit : 0;
+    if (product.precio !== null && product.precio !== undefined) {
+        const legacyPrice = Number(product.precio);
+        if (Number.isFinite(legacyPrice) && legacyPrice > 0) return legacyPrice;
     }
-    const grams = Number(product.peso_gramos || 0);
-    const rate = Number(aportePorGramo || 0);
-    if (!Number.isFinite(grams) || !Number.isFinite(rate) || grams < 0 || rate < 0) return 0;
-    return grams * rate;
+    return null;
+}
+
+export function getConfiguredProductAporte(
+    product: PricingProductLike | null | undefined
+): number {
+    const resolved = tryGetConfiguredProductAporte(product);
+    if (resolved === null) {
+        const label = product?.nombre || product?.id || 'desconocido';
+        throw new Error(
+            `Error de configuración: el producto "${label}" no tiene configurado su aporte individual.`
+        );
+    }
+    return resolved;
+}
+
+export function getUnitAporte(
+    product: PricingProductLike | null | undefined,
+    _ignoredAportePorGramo?: number
+): number {
+    return getConfiguredProductAporte(product);
 }
 
 export function calculateItemAporte(
     product: PricingProductLike | null | undefined,
     cantidad: number,
-    aportePorGramo: number
+    _ignoredAportePorGramo?: number
 ): number {
     const qty = Number(cantidad || 0);
     if (!Number.isFinite(qty) || qty <= 0) return 0;
-    return getUnitAporte(product, aportePorGramo) * qty;
+    return getConfiguredProductAporte(product) * qty;
 }
 
 export function calculateCartSummary(
     items: PricingCartItemLike[],
-    aportePorGramo: number
+    _ignoredAportePorGramo?: number
 ): {
     floresGramos: number;
     aceitesUnidades: number;
@@ -84,7 +98,7 @@ export function calculateCartSummary(
         if (typeof item.precioUnitario === 'number' && Number.isFinite(item.precioUnitario) && item.precioUnitario >= 0) {
             aporteTotal += item.precioUnitario * qty;
         } else {
-            aporteTotal += calculateItemAporte(prod, qty, aportePorGramo);
+            aporteTotal += calculateItemAporte(prod, qty);
         }
     }
 
@@ -102,7 +116,7 @@ export function resolveOrderTotal(
         }>;
     },
     productsById: Map<string, PricingProductLike>,
-    aportePorGramo: number
+    _ignoredAportePorGramo?: number
 ): number {
     if (typeof order.total === 'number' && Number.isFinite(order.total) && order.total > 0) {
         return order.total;
@@ -117,7 +131,10 @@ export function resolveOrderTotal(
             continue;
         }
         const prod = item.producto || (item.productoId ? productsById.get(item.productoId) : undefined);
-        sum += calculateItemAporte(prod, qty, aportePorGramo);
+        const unit = tryGetConfiguredProductAporte(prod);
+        if (unit !== null) {
+            sum += unit * qty;
+        }
     }
     return sum;
 }

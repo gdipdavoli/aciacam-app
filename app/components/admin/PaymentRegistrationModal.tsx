@@ -90,7 +90,6 @@ export default function PaymentRegistrationModal({
     const { user, session } = useAuth();
     const isAdmin = String(user?.rol || '').trim().toLowerCase() === 'admin';
     const [products, setProducts] = useState<Producto[]>([]);
-    const [aportePorGramo, setAportePorGramo] = useState<number>(10000);
     const [loadingProducts, setLoadingProducts] = useState(true);
     const [submitting, setSubmitting] = useState(false);
     const attemptCommandIdsRef = useRef<Map<string, string>>(new Map());
@@ -155,15 +154,9 @@ export default function PaymentRegistrationModal({
     useEffect(() => {
         if (isOpen) {
             setLoadingProducts(true);
-            Promise.all([
-                StoreService.getProductos(true),
-                StoreService.getGlobalConfigs().catch(() => ({ aporte_por_gramo: 10000 }))
-            ])
-                .then(([prods, cfg]) => {
+            StoreService.getProductos(true)
+                .then((prods) => {
                     setProducts(prods);
-                    if (cfg && typeof (cfg as any).aporte_por_gramo === 'number') {
-                        setAportePorGramo((cfg as any).aporte_por_gramo);
-                    }
                 })
                 .catch(err => console.error("Error loading products:", err))
                 .finally(() => setLoadingProducts(false));
@@ -647,8 +640,7 @@ export default function PaymentRegistrationModal({
                         const productsById = new Map(products.map(p => [p.id, p]));
                         const expectedAporte = resolveOrderTotal(
                             { total: orderSummary?.total, items: orderItems },
-                            productsById,
-                            aportePorGramo
+                            productsById
                         );
                         return (
                             <div className="bg-muted/30 p-4 rounded-xl border border-border/80 space-y-3">

@@ -402,38 +402,35 @@ export const StoreService = {
         // 4. Authoritative aporte calculation from DB catalog + global_configs (consistent with checkout & preserves historical orders)
         let authoritativeItems = items;
         let authoritativeTotal: number | undefined = undefined;
-        try {
-            const productIds = Array.from(new Set(items.map(i => i.productoId).filter(Boolean)));
-            const [{ data: dbProds }, cfg] = await Promise.all([
-                productIds.length > 0
-                    ? supabase.from('products').select('id, nombre, tipo, peso_gramos, aporte_unidad, precio').in('id', productIds)
-                    : Promise.resolve({ data: [] as any[] }),
-                StoreService.getGlobalConfigs().catch(() => ({ aporte_por_gramo: 10000 }))
-            ]);
-            const prodMap = new Map((dbProds || []).map((p: any) => [p.id, p]));
-            const rate = Number((cfg as any)?.aporte_por_gramo || 10000);
-            authoritativeItems = items.map(item => {
-                const dbProd = prodMap.get(item.productoId);
-                if (!dbProd) return item;
-                const unitAporte = getUnitAporte(dbProd, rate);
-                return {
-                    ...item,
-                    productoNombre: dbProd.nombre,
-                    tipo: dbProd.tipo,
-                    peso_gramos: dbProd.peso_gramos,
-                    precioUnitario: unitAporte,
-                };
-            });
-            const summary = calculateCartSummary(
-                authoritativeItems.map(i => ({ ...i, producto: prodMap.get(i.productoId) || null })),
-                rate
-            );
-            if (summary.aporteTotal > 0) {
-                authoritativeTotal = summary.aporteTotal;
-            }
-        } catch (pricingErr) {
-            console.warn("Authoritative pricing lookup fallback:", pricingErr);
+        const productIds = Array.from(new Set(items.map(i => i.productoId).filter(Boolean)));
+        const { data: dbProds, error: prodLookupErr } = productIds.length > 0
+            ? await supabase.from('products').select('id, nombre, tipo, peso_gramos, aporte_unidad, precio').in('id', productIds)
+            : { data: [] as any[], error: null };
+
+        if (prodLookupErr) {
+            throw new Error('No se pudo verificar la configuración de aportes de los productos.');
         }
+
+        const prodMap = new Map((dbProds || []).map((p: any) => [p.id, p]));
+        authoritativeItems = items.map(item => {
+            const dbProd = prodMap.get(item.productoId);
+            if (!dbProd) {
+                throw new Error(`Producto no encontrado en el catálogo (${item.productoNombre || item.productoId}).`);
+            }
+            const unitAporte = getUnitAporte(dbProd);
+            return {
+                ...item,
+                productoNombre: dbProd.nombre,
+                tipo: dbProd.tipo,
+                peso_gramos: dbProd.peso_gramos,
+                aporte_unidad: dbProd.aporte_unidad,
+                precioUnitario: unitAporte,
+            };
+        });
+        const summary = calculateCartSummary(
+            authoritativeItems.map(i => ({ ...i, producto: prodMap.get(i.productoId) || null }))
+        );
+        authoritativeTotal = summary.aporteTotal;
 
         const dbRow: any = {
             socio_id: socioId,
