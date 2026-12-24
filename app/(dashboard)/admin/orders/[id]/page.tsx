@@ -683,42 +683,7 @@ export default function OrderDetailsPage() {
                                 padding: '0.75rem 0'
                             }}>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                                    <div style={{ marginTop: '0.75rem', paddingTop: '0.75rem', borderTop: '1px solid hsl(var(--border))', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.95rem' }}>
-                        <span style={{ color: 'hsl(var(--muted-foreground))', fontWeight: 500 }}>Aporte total del pedido:</span>
-                        <strong style={{ fontSize: '1.05rem', color: 'hsl(var(--primary))' }}>
-                            ${Number(order.total || 0).toLocaleString('es-AR')}
-                        </strong>
-                    </div>
-
-                    {monthlySummary && (() => {
-                        const prodMap = new Map(allProducts.map(p => [p.id, p]));
-                        const currentOrderGrams = extractOrderDispensationUnits(order.items, prodMap).flowerGrams;
-                        const editedOrderGrams = extractOrderDispensationUnits(isEditing ? editedItems : order.items, prodMap).flowerGrams;
-                        const isTerminalOrder = isFinalStatus(order.estado);
-                        const otherPendingGrams = isTerminalOrder
-                            ? monthlySummary.pendingGrams
-                            : Math.max(0, Number((monthlySummary.pendingGrams - currentOrderGrams).toFixed(2)));
-                        const netAvailable = Math.max(
-                            0,
-                            Number((monthlySummary.limitGrams - monthlySummary.dispensedGrams - otherPendingGrams - (isTerminalOrder ? 0 : editedOrderGrams)).toFixed(2))
-                        );
-                        return (
-                            <div style={{ marginTop: '0.75rem', padding: '0.75rem', borderRadius: 'var(--radius)', backgroundColor: 'hsl(var(--muted) / 0.45)', border: '1px solid hsl(var(--border))', fontSize: '0.8rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: '0.5rem' }}>
-                                <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Límite efectivo</span><strong>{monthlySummary.limitGrams} g</strong></div>
-                                <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Dispensado mes</span><strong>{monthlySummary.dispensedGrams} g</strong></div>
-                                <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Otros pendientes</span><strong>{otherPendingGrams} g</strong></div>
-                                <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Este pedido</span><strong>{editedOrderGrams} g</strong></div>
-                                <div><span style={{ color: 'hsl(var(--muted-foreground))', display: 'block' }}>Disponible neto</span><strong>{netAvailable} g</strong></div>
-                            </div>
-                        );
-                    })()}
-                    {monthlySummaryError && (
-                        <div style={{ marginTop: '0.5rem', fontSize: '0.78rem', color: '#b91c1c' }}>
-                            {monthlySummaryError}
-                        </div>
-                    )}
-
-                    {isEditing && (
+                                    {isEditing && (
                                         <button
                                             onClick={() => deleteItem(idx)}
                                             style={{ color: 'red', background: 'none', border: 'none', cursor: 'pointer', padding: '0 0.5rem' }}
