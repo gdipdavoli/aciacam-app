@@ -326,6 +326,109 @@ async function main() {
     assert.equal(rReg.status, 200);
     console.log('✓ Test 7: Regularización administrativa auditada operativa por encima del límite OK');
 
+    // 8. December orders edited, cancelled, and delivered in January preserve 2026-12 imputation without double-counting
+    const decSocioId = crypto.randomUUID();
+    createdSocioIds.push(decSocioId);
+    const { error: decSocioErr } = await sb.from('socios').insert({
+      id: decSocioId,
+      nombre: 'DecJan',
+      apellido: `LIM04_${tag}`,
+      dni: String(92000000 + Math.floor(Math.random() * 7000000)),
+      email: `${tag}_decjan@example.invalid`,
+      status: 'active',
+      rol: 'socio',
+      bloqueado: false,
+      reprocann_estado: 'vigente',
+      reprocann_fecha_alta: '2025-01-01',
+      reprocann_fecha_vencimiento: '2027-12-31',
+      limite_mensual_modo: 'individual',
+      limite_mensual_gramos: 20,
+    });
+    assert.ifError(decSocioErr);
+
+    const decEditOrderId = crypto.randomUUID();
+    const decCancelOrderId = crypto.randomUUID();
+    const decBlockedOrderId = crypto.randomUUID();
+    const janOrderId = crypto.randomUUID();
+    createdOrderIds.push(decEditOrderId, decCancelOrderId, janOrderId);
+
+    const { error: dec1Err } = await sbAdm.from('pedidos').insert({
+      id: decEditOrderId, socio_id: decSocioId, estado: 'pendiente', tipo_pedido: 'retiro_sede',
+      origen: 'admin', created_by_user_id: aAuth.user!.id, total: 130000,
+      quota_month_start: '2026-12-01',
+      items: [{ productoId: p5.id, productoNombre: p5.nombre, cantidad: 2, peso_gramos: 5, precioUnitario: 65000 }],
+    });
+    assert.ifError(dec1Err);
+
+    const { error: dec2Err } = await sbAdm.from('pedidos').insert({
+      id: decCancelOrderId, socio_id: decSocioId, estado: 'pendiente', tipo_pedido: 'retiro_sede',
+      origen: 'admin', created_by_user_id: aAuth.user!.id, total: 130000,
+      quota_month_start: '2026-12-01',
+      items: [{ productoId: p5.id, productoNombre: p5.nombre, cantidad: 2, peso_gramos: 5, precioUnitario: 65000 }],
+    });
+    assert.ifError(dec2Err);
+
+    const { error: dec3BlockErr } = await sbAdm.from('pedidos').insert({
+      id: decBlockedOrderId, socio_id: decSocioId, estado: 'pendiente', tipo_pedido: 'retiro_sede',
+      origen: 'admin', created_by_user_id: aAuth.user!.id, total: 65000,
+      quota_month_start: '2026-12-01',
+      items: [{ productoId: p5.id, productoNombre: p5.nombre, cantidad: 1, peso_gramos: 5, precioUnitario: 65000 }],
+    });
+    assert.ok(dec3BlockErr && /MONTHLY_LIMIT_EXCEEDED/i.test(dec3BlockErr.message), 'Tercer pedido de diciembre debe exceder 20g');
+
+    // Cancel in January -> frees 10g in December
+    const { error: decCancelErr } = await sbAdm.from('pedidos').update({ estado: 'cancelado' }).eq('id', decCancelOrderId);
+    assert.ifError(decCancelErr);
+
+    // Edit in January: +5g (total 15g <= 20g) succeeds; 25g fails 409
+    const rDecEditOk = await fetch(`${BASE_URL}/api/admin/pedidos/${decEditOrderId}/items`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admToken}` },
+      body: JSON.stringify({ items: [{ productoId: p5.id, cantidad: 3 }] }),
+    });
+    assert.equal(rDecEditOk.status, 200);
+
+    const rDecEditFail = await fetch(`${BASE_URL}/api/admin/pedidos/${decEditOrderId}/items`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admToken}` },
+      body: JSON.stringify({ items: [{ productoId: p5.id, cantidad: 5 }] }),
+    });
+    assert.equal(rDecEditFail.status, 409);
+
+    // Deliver in January -> stays imputed to 2026-12 with 15g dispensed, 0g pending (no double counting)
+    const { error: decDelErr } = await sbAdm.rpc('confirm_order_payment_command', {
+      p_command_id: crypto.randomUUID(),
+      p_order_id: decEditOrderId,
+      p_target_status: 'retirado',
+      p_payments: [],
+      p_actor_id: aAuth.user!.id,
+    });
+    assert.ifError(decDelErr);
+
+    const { data: decRow } = await sb.from('pedidos').select('quota_month_start, estado').eq('id', decEditOrderId).single();
+    assert.equal(decRow?.quota_month_start, '2026-12-01');
+    assert.equal(decRow?.estado, 'retirado');
+
+    // Separate January period (2027-01) has full 20g available independently of December's 15g
+    const { error: janInsErr } = await sbAdm.from('pedidos').insert({
+      id: janOrderId, socio_id: decSocioId, estado: 'pendiente', tipo_pedido: 'retiro_sede',
+      origen: 'admin', created_by_user_id: aAuth.user!.id, total: 260000,
+      quota_month_start: '2027-01-01',
+      items: [{ productoId: p5.id, productoNombre: p5.nombre, cantidad: 4, peso_gramos: 5, precioUnitario: 65000 }],
+    });
+    assert.ifError(janInsErr);
+
+    const rDecList = await fetch(`${BASE_URL}/api/admin/pedidos?status=all&search=${encodeURIComponent(tag)}&limit=15`, {
+      headers: { Authorization: `Bearer ${admToken}` },
+    });
+    assert.equal(rDecList.status, 200);
+    const decListJson = await rDecList.json();
+    const decListRow = decListJson.pedidos.find((o: any) => o.id === decEditOrderId);
+    const janListRow = decListJson.pedidos.find((o: any) => o.id === janOrderId);
+    assert.ok(decListRow?.monthlyQuota && decListRow.monthlyQuota.monthKey === '2026-12' && decListRow.monthlyQuota.dispensedGrams === 15 && decListRow.monthlyQuota.pendingGrams === 0);
+    assert.ok(janListRow?.monthlyQuota && janListRow.monthlyQuota.monthKey === '2027-01' && janListRow.monthlyQuota.pendingGrams === 20 && janListRow.monthlyQuota.dispensedGrams === 0);
+    console.log('✓ Test 8: Pedidos de diciembre editados, cancelados y entregados en enero conservan 2026-12 sin duplicar ni afectar 2027-01 OK');
+
     console.log('=== MEJ-LIM-04 FULL INTEGRATION SUITE: ALL PASS ===');
   } finally {
     if (createdOrderIds.length > 0) {

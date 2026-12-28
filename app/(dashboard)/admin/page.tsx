@@ -952,7 +952,7 @@ export default function AdminOrdersPage() {
                                                                     />
                                                                 </div>
                                                                 <div className="text-[10px] leading-tight text-muted-foreground tabular-nums">
-                                                                    <span className="font-semibold text-foreground">{q.totalCommittedGrams}</span>/{q.effectiveLimitGrams}g · Disp: <span className={q.availableGrams <= 0 ? 'font-bold text-amber-700 dark:text-amber-300' : 'font-semibold text-emerald-700 dark:text-emerald-300'}>{q.availableGrams}g</span>
+                                                                    <span className="font-semibold text-foreground">{q.totalCommittedGrams}</span>/{q.effectiveLimitGrams}g · Disponible: <span className={q.availableGrams <= 0 ? 'font-bold text-amber-700 dark:text-amber-300' : 'font-semibold text-emerald-700 dark:text-emerald-300'}>{q.availableGrams}g</span>
                                                                     {q.isHistoricalMonth && (
                                                                         <span className="block text-[9px] text-muted-foreground/80">
                                                                             Período {q.monthLabel}

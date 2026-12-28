@@ -296,7 +296,32 @@ async function runIntegrationTests() {
     });
     assert.ifError(c1Err);
 
-    // 2) Second order that pushes total > 40g
+    // 2) Second order that pushes total > 40g is blocked at creation by MEJ-LIM-04
+    const order2BlockedId = crypto.randomUUID();
+    const { error: o2BlockErr } = await sbUser.from('pedidos').insert({
+      id: order2BlockedId,
+      socio_id: socioId,
+      estado: 'pendiente',
+      tipo_pedido: 'retiro_sede',
+      origen: 'admin',
+      created_by_user_id: adminAuthId,
+      total: 10000 * grams10,
+      items: [{ productoId: prodId, productoNombre: prodName, cantidad: qtyFor10, peso_gramos: prodWeight }],
+    });
+    assert.ok(o2BlockErr && /MONTHLY_LIMIT_EXCEEDED/i.test(o2BlockErr.message), `Esperaba MONTHLY_LIMIT_EXCEEDED en INSERT, obtuvo: ${o2BlockErr?.message}`);
+    const parsed2Create = parseMonthlyLimitExceededMessage(o2BlockErr!.message);
+    assert.ok(parsed2Create, `parseMonthlyLimitExceededMessage no pudo parsear en INSERT: ${o2BlockErr!.message}`);
+    assert.equal(parsed2Create!.effectiveLimitGrams, 40);
+    assert.equal(parsed2Create!.dispensedGrams, grams35);
+    assert.equal(parsed2Create!.orderFlowerGrams, grams10);
+    assert.equal(parsed2Create!.projectedDispensedGrams, grams35 + grams10);
+    assert.equal(parsed2Create!.excessGrams, grams35 + grams10 - 40);
+    assert.equal(parsed2Create!.availableGrams, 40 - grams35);
+    console.log(`✓ Integration Test 2a: MEJ-LIM-04 bloquea INSERT >40g (${grams35}g + ${grams10}g > 40) OK`);
+
+    // 2b) Pre-existing pending order when limit is later lowered -> confirm_order_payment_command blocks with MONTHLY_LIMIT_EXCEEDED
+    const tempHighLimit = grams35 + grams10 + prodWeight;
+    await sb.from('socios').update({ limite_mensual_modo: 'individual', limite_mensual_gramos: tempHighLimit }).eq('id', socioId);
     const order2Id = crypto.randomUUID();
     createdOrderIds.push(order2Id);
     const { error: o2Err } = await sbUser.from('pedidos').insert({
@@ -310,6 +335,8 @@ async function runIntegrationTests() {
       items: [{ productoId: prodId, productoNombre: prodName, cantidad: qtyFor10, peso_gramos: prodWeight }],
     });
     assert.ifError(o2Err);
+
+    await sb.from('socios').update({ limite_mensual_modo: 'general', limite_mensual_gramos: null }).eq('id', socioId);
 
     const { error: c2Err } = await sbUser.rpc('confirm_order_payment_command', {
       p_command_id: crypto.randomUUID(),
@@ -328,7 +355,7 @@ async function runIntegrationTests() {
     assert.equal(parsed2!.projectedDispensedGrams, grams35 + grams10);
     assert.equal(parsed2!.excessGrams, grams35 + grams10 - 40);
     assert.equal(parsed2!.availableGrams, 40 - grams35);
-    console.log(`✓ Integration Test 2: MONTHLY_LIMIT_EXCEEDED real (${grams35}g + ${grams10}g > 40) parseado exactamente OK`);
+    console.log(`✓ Integration Test 2b: MONTHLY_LIMIT_EXCEEDED en entrega (${grams35}g + ${grams10}g > 40) parseado exactamente OK`);
 
     // 3) Regularize order2Id from pendiente -> retirado with payment + idempotency retry
     const regCmdId = crypto.randomUUID();
@@ -369,7 +396,8 @@ await new Promise((r) => setTimeout(r, 1000));
     assert.equal((pagos2 || []).length, 1, 'No debe duplicar pagos al reintentar regularización');
     console.log('✓ Integration Test 3: Regularización pendiente -> retirado con aporte e idempotencia OK');
 
-    // 4) Already exceeded (grams35 + grams10 = 45g > 40g) with delivery order
+    // 4) Already exceeded (grams35 + grams10 = 45g > 40g) with pre-existing pending order3Id
+    await sb.from('socios').update({ limite_mensual_modo: 'individual', limite_mensual_gramos: grams35 + grams10 + prodWeight }).eq('id', socioId);
     const order3Id = crypto.randomUUID();
     createdOrderIds.push(order3Id);
     const { error: o3Err } = await sbUser.from('pedidos').insert({
@@ -383,6 +411,7 @@ await new Promise((r) => setTimeout(r, 1000));
       items: [{ productoId: prodId, productoNombre: prodName, cantidad: 1, peso_gramos: prodWeight }],
     });
     assert.ifError(o3Err);
+    await sb.from('socios').update({ limite_mensual_modo: 'general', limite_mensual_gramos: null }).eq('id', socioId);
 
     const { error: c3Err } = await sbUser.rpc('confirm_order_payment_command', {
       p_command_id: crypto.randomUUID(),
@@ -443,29 +472,17 @@ await new Promise((r) => setTimeout(r, 1000));
     const o20b = crypto.randomUUID();
     createdOrderIds.push(o20a, o20b);
 
-    const { error: o20Err } = await sbUser.from('pedidos').insert([
-      {
-        id: o20a,
-        socio_id: socio20Id,
-        estado: 'pendiente',
-        tipo_pedido: 'retiro_sede',
-        origen: 'admin',
-        created_by_user_id: adminAuthId,
-        total: 10000 * grams15,
-        items: [{ productoId: prodId, productoNombre: prodName, cantidad: qty15, peso_gramos: prodWeight }],
-      },
-      {
-        id: o20b,
-        socio_id: socio20Id,
-        estado: 'pendiente',
-        tipo_pedido: 'retiro_sede',
-        origen: 'admin',
-        created_by_user_id: adminAuthId,
-        total: 10000 * gramsOver20,
-        items: [{ productoId: prodId, productoNombre: prodName, cantidad: qtyForOver20, peso_gramos: prodWeight }],
-      },
-    ]);
-    assert.ifError(o20Err);
+    const { error: o20aErr } = await sbUser.from('pedidos').insert({
+      id: o20a,
+      socio_id: socio20Id,
+      estado: 'pendiente',
+      tipo_pedido: 'retiro_sede',
+      origen: 'admin',
+      created_by_user_id: adminAuthId,
+      total: 10000 * grams15,
+      items: [{ productoId: prodId, productoNombre: prodName, cantidad: qty15, peso_gramos: prodWeight }],
+    });
+    assert.ifError(o20aErr);
 
     const { error: c20aErr } = await sbUser.rpc('confirm_order_payment_command', {
       p_command_id: crypto.randomUUID(),
@@ -475,6 +492,39 @@ await new Promise((r) => setTimeout(r, 1000));
       p_actor_id: adminSocio.auth_user_id || adminSocio.id,
     });
     assert.ifError(c20aErr);
+
+    // Block at INSERT under 20g limit
+    const { error: o20bBlockErr } = await sbUser.from('pedidos').insert({
+      id: o20b,
+      socio_id: socio20Id,
+      estado: 'pendiente',
+      tipo_pedido: 'retiro_sede',
+      origen: 'admin',
+      created_by_user_id: adminAuthId,
+      total: 10000 * gramsOver20,
+      items: [{ productoId: prodId, productoNombre: prodName, cantidad: qtyForOver20, peso_gramos: prodWeight }],
+    });
+    assert.ok(o20bBlockErr && /MONTHLY_LIMIT_EXCEEDED/i.test(o20bBlockErr.message), `Esperaba MONTHLY_LIMIT_EXCEEDED en INSERT 20g, obtuvo: ${o20bBlockErr?.message}`);
+    const parsed20Create = parseMonthlyLimitExceededMessage(o20bBlockErr!.message);
+    assert.ok(parsed20Create);
+    assert.equal(parsed20Create!.effectiveLimitGrams, 20);
+    assert.equal(parsed20Create!.dispensedGrams, grams15);
+    assert.equal(parsed20Create!.orderFlowerGrams, gramsOver20);
+
+    // Also verify delivery block when pending order pre-existed
+    await sb.from('socios').update({ limite_mensual_gramos: grams15 + gramsOver20 }).eq('id', socio20Id);
+    const { error: o20bErr } = await sbUser.from('pedidos').insert({
+      id: o20b,
+      socio_id: socio20Id,
+      estado: 'pendiente',
+      tipo_pedido: 'retiro_sede',
+      origen: 'admin',
+      created_by_user_id: adminAuthId,
+      total: 10000 * gramsOver20,
+      items: [{ productoId: prodId, productoNombre: prodName, cantidad: qtyForOver20, peso_gramos: prodWeight }],
+    });
+    assert.ifError(o20bErr);
+    await sb.from('socios').update({ limite_mensual_gramos: 20 }).eq('id', socio20Id);
 
     const { error: c20bErr } = await sbUser.rpc('confirm_order_payment_command', {
       p_command_id: crypto.randomUUID(),
