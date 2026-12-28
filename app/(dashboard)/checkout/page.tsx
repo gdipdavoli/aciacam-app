@@ -11,6 +11,7 @@ import { SlotSelector } from '@/app/components/SlotSelector';
 import MonthlyDispensationCard from '@/app/components/socio/MonthlyDispensationCard';
 import { toast } from 'sonner';
 import { calculateCartSummary, getUnitAporte, tryGetConfiguredProductAporte } from '@/app/lib/order-pricing';
+import type { MonthlyDispensationSummary } from '@/app/lib/monthly-dispensation';
 import { supabase } from '@/services/supabaseClient';
 
 export default function CheckoutPage() {
@@ -68,6 +69,8 @@ export default function CheckoutPage() {
         limite_gramos_max: 40,
         limite_gramos_min: 5
     });
+    const [monthlyQuota, setMonthlyQuota] = useState<MonthlyDispensationSummary | null>(null);
+    const [monthlyQuotaError, setMonthlyQuotaError] = useState<string | null>(null);
 
     useEffect(() => {
         StoreService.getGlobalConfigs().then(data => {
@@ -76,6 +79,27 @@ export default function CheckoutPage() {
             }
         });
     }, []);
+
+    useEffect(() => {
+        if (!user?.id) return;
+        let cancelled = false;
+        fetch(`/api/socios/${user.id}/monthly-dispensation`, { credentials: 'include' })
+            .then(async (r) => {
+                const d = await r.json().catch(() => null);
+                if (!r.ok || !d) throw new Error(d?.error || 'No se pudo consultar tu cupo mensual.');
+                return d as MonthlyDispensationSummary;
+            })
+            .then((d) => {
+                if (!cancelled) {
+                    setMonthlyQuota(d);
+                    setMonthlyQuotaError(null);
+                }
+            })
+            .catch((err: any) => {
+                if (!cancelled) setMonthlyQuotaError(err?.message || 'No se pudo consultar tu cupo mensual.');
+            });
+        return () => { cancelled = true; };
+    }, [user?.id]);
 
     // Sync address fields with profile when it loads
     React.useEffect(() => {
@@ -213,7 +237,9 @@ export default function CheckoutPage() {
             console.error("Failed to create order", error);
             let msg = "Hubo un error al crear el pedido";
             if (error?.message) {
-                if (error.message.includes('DELIVERY_DISABLED')) {
+                if (error.message.includes('MONTHLY_LIMIT_EXCEEDED')) {
+                    msg = "El pedido supera tu límite mensual disponible considerando tus dispensas y pedidos pendientes.";
+                } else if (error.message.includes('DELIVERY_DISABLED')) {
                     msg = "Los envíos a domicilio no están habilitados para tu cuenta. Por favor seleccioná retiro en sede.";
                 } else if (error.message.includes('ORDER_STOCK_INSUFFICIENT') || error.message.includes('PRODUCT_UNAVAILABLE')) {
                     msg = "El stock disponible cambió durante la operación. Por favor reintentá con otra cantidad.";
@@ -583,8 +609,40 @@ export default function CheckoutPage() {
                                 );
                             }
                             const summary = calculateCartSummary(items);
+                            const quotaExceeded = Boolean(
+                                monthlyQuota &&
+                                summary.floresGramos > 0 &&
+                                summary.floresGramos > monthlyQuota.availableAfterPendingGrams
+                            );
                             return (
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                    {monthlyQuota && (
+                                        <div style={{ padding: '0.75rem', borderRadius: '6px', backgroundColor: quotaExceeded ? '#fffbeb' : 'hsl(var(--muted) / 0.45)', border: quotaExceeded ? '1px solid #f59e0b' : '1px solid hsl(var(--border))', fontSize: '0.82rem', marginBottom: '0.5rem' }}>
+                                            <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600, marginBottom: '0.35rem' }}>
+                                                <span>Cupo mensual ({monthlyQuota.monthLabel})</span>
+                                                <span>{Number((monthlyQuota.dispensedGrams + monthlyQuota.pendingGrams).toFixed(2))} / {monthlyQuota.limitGrams}g</span>
+                                            </div>
+                                            <div style={{ height: '6px', width: '100%', borderRadius: '999px', backgroundColor: 'hsl(var(--muted))', overflow: 'hidden', display: 'flex', marginBottom: '0.4rem' }}>
+                                                <div style={{ height: '100%', backgroundColor: '#10b981', width: `${monthlyQuota.dispensedPercent}%` }} />
+                                                <div style={{ height: '100%', backgroundColor: '#f59e0b', width: `${monthlyQuota.pendingPercent}%` }} />
+                                            </div>
+                                            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.4rem', color: 'hsl(var(--muted-foreground))' }}>
+                                                <span>Dispensado: <strong>{monthlyQuota.dispensedGrams}g</strong></span>
+                                                <span>Pendientes: <strong>{monthlyQuota.pendingGrams}g</strong></span>
+                                                <span>Disponible: <strong style={{ color: quotaExceeded ? '#b45309' : '#15803d' }}>{monthlyQuota.availableAfterPendingGrams}g</strong></span>
+                                            </div>
+                                            {quotaExceeded && (
+                                                <div style={{ marginTop: '0.5rem', color: '#92400e', fontWeight: 600 }}>
+                                                    Tenés {monthlyQuota.availableAfterPendingGrams}g disponibles y estás solicitando {summary.floresGramos}g. Reducí la cantidad para poder confirmar la solicitud.
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+                                    {monthlyQuotaError && (
+                                        <div style={{ padding: '0.5rem', borderRadius: '6px', backgroundColor: '#fef2f2', border: '1px solid #fca5a5', color: '#991b1b', fontSize: '0.78rem' }}>
+                                            {monthlyQuotaError}
+                                        </div>
+                                    )}
                                     {summary.floresGramos > 0 && (
                                         <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 500, fontSize: '1rem' }}>
                                             <span>Total flores solicitado (gramos)</span>

@@ -57,7 +57,50 @@ const MONTH_NAMES_ES = [
 ];
 
 export const DELIVERED_DISPENSATION_STATUSES = new Set(['entregado', 'retirado']);
-export const PENDING_DISPENSATION_STATUSES = new Set(['pendiente', 'confirmado', 'en_preparacion']);
+export const PENDING_DISPENSATION_STATUSES = new Set([
+    'pendiente',
+    'confirmado',
+    'en_preparacion',
+    'listo_para_retiro',
+    'en_camino',
+]);
+
+export function resolveOrderQuotaMonthKey(order: {
+    quota_month_start?: string | null;
+    fecha_entrega_efectiva?: string | null;
+    created_at?: string | null;
+    estado?: string | null;
+}): string | null {
+    if (order.quota_month_start && /^\d{4}-\d{2}/.test(String(order.quota_month_start))) {
+        return String(order.quota_month_start).slice(0, 7);
+    }
+    const estado = String(order.estado || '').toLowerCase();
+    if (DELIVERED_DISPENSATION_STATUSES.has(estado)) {
+        const eff = toSanLuisCivilDate(order.fecha_entrega_efectiva);
+        if (eff) return eff.slice(0, 7);
+    }
+    const created = toSanLuisCivilDate(order.created_at);
+    return created ? created.slice(0, 7) : null;
+}
+
+export function getMonthBoundsForKey(monthKey: string): {
+    year: number;
+    month: number;
+    monthKey: string;
+    monthLabel: string;
+    monthStartDate: string;
+    nextMonthStartDate: string;
+} {
+    const [yStr, mStr] = monthKey.split('-');
+    const year = Number(yStr);
+    const month = Number(mStr);
+    const monthLabel = `${MONTH_NAMES_ES[month - 1] || mStr} ${year}`;
+    const monthStartDate = `${year}-${String(month).padStart(2, '0')}-01`;
+    const nextYear = month === 12 ? year + 1 : year;
+    const nextMonth = month === 12 ? 1 : month + 1;
+    const nextMonthStartDate = `${nextYear}-${String(nextMonth).padStart(2, '0')}-01`;
+    return { year, month, monthKey, monthLabel, monthStartDate, nextMonthStartDate };
+}
 
 /**
  * Convierte un timestamp ISO o fecha YYYY-MM-DD a fecha civil YYYY-MM-DD en America/Argentina/San_Luis (UTC-3).
@@ -295,19 +338,21 @@ export function validateOrderDispensationItems(
  *   (No sustituye fecha_creacion/created_at cuando falta fecha_entrega_efectiva.)
  * - Pendiente de entrega: pedidos en estado 'pendiente', 'confirmado' o 'en_preparacion' (no archivados).
  */
-export function computeMonthlyDispensationSummary(params: {
+export function computeMonthlyDispensationSummaryForMonth(params: {
     orders: Array<{
         id?: string;
         estado: string;
         archivado?: boolean | null;
+        quota_month_start?: string | null;
         fecha_entrega_efectiva?: string | null;
+        created_at?: string | null;
         items?: any[] | null;
     }>;
     limitResolution: MonthlyLimitResolution;
-    now?: Date;
+    monthKey: string;
     fallbackProductMap?: Map<string, { tipo?: string; peso_gramos?: number; nombre?: string }>;
 }): MonthlyDispensationSummary {
-    const bounds = getSanLuisMonthBounds(params.now);
+    const bounds = getMonthBoundsForKey(params.monthKey);
     let dispensedGrams = 0;
     let pendingGrams = 0;
     let deliveredOrdersCount = 0;
@@ -322,22 +367,25 @@ export function computeMonthlyDispensationSummary(params: {
         if (estado === 'cancelado') continue;
 
         if (DELIVERED_DISPENSATION_STATUSES.has(estado)) {
-            const effDate = toSanLuisCivilDate(order.fecha_entrega_efectiva);
-            if (!effDate) {
+            if (!order.quota_month_start && !toSanLuisCivilDate(order.fecha_entrega_efectiva)) {
                 missingEffectiveDateDeliveredCount++;
                 continue;
             }
-            if (effDate >= bounds.monthStartDate && effDate < bounds.nextMonthStartDate) {
+            const orderMonth = resolveOrderQuotaMonthKey(order);
+            if (orderMonth === bounds.monthKey) {
                 const { flowerGrams, goterosCount } = extractOrderDispensationUnits(order.items, params.fallbackProductMap);
                 dispensedGrams += flowerGrams;
                 goterosDispensedCount += goterosCount;
                 deliveredOrdersCount++;
             }
         } else if (PENDING_DISPENSATION_STATUSES.has(estado)) {
-            const { flowerGrams, goterosCount } = extractOrderDispensationUnits(order.items, params.fallbackProductMap);
-            pendingGrams += flowerGrams;
-            goterosPendingCount += goterosCount;
-            pendingOrdersCount++;
+            const orderMonth = resolveOrderQuotaMonthKey(order);
+            if (!orderMonth || orderMonth === bounds.monthKey) {
+                const { flowerGrams, goterosCount } = extractOrderDispensationUnits(order.items, params.fallbackProductMap);
+                pendingGrams += flowerGrams;
+                goterosPendingCount += goterosCount;
+                pendingOrdersCount++;
+            }
         }
     }
 
@@ -371,6 +419,29 @@ export function computeMonthlyDispensationSummary(params: {
         goterosPendingCount,
         missingEffectiveDateDeliveredCount,
     };
+}
+
+export function computeMonthlyDispensationSummary(params: {
+    orders: Array<{
+        id?: string;
+        estado: string;
+        archivado?: boolean | null;
+        quota_month_start?: string | null;
+        fecha_entrega_efectiva?: string | null;
+        created_at?: string | null;
+        items?: any[] | null;
+    }>;
+    limitResolution: MonthlyLimitResolution;
+    now?: Date;
+    fallbackProductMap?: Map<string, { tipo?: string; peso_gramos?: number; nombre?: string }>;
+}): MonthlyDispensationSummary {
+    const bounds = getSanLuisMonthBounds(params.now);
+    return computeMonthlyDispensationSummaryForMonth({
+        orders: params.orders,
+        limitResolution: params.limitResolution,
+        monthKey: bounds.monthKey,
+        fallbackProductMap: params.fallbackProductMap,
+    });
 }
 
 export interface ParsedMonthlyLimitExceededDetails {

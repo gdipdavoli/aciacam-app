@@ -491,6 +491,15 @@ export const StoreService = {
             if (rawMsg.includes('REQUIERE_REVISION_DOCUMENTAL')) {
                 throw new Error(`REQUIERE_REVISION_DOCUMENTAL: ${rawMsg}`);
             }
+            if (rawMsg.includes('MONTHLY_LIMIT_EXCEEDED')) {
+                const errObj: any = new Error(rawMsg);
+                errObj.code = 'MONTHLY_LIMIT_EXCEEDED';
+                const parsed = parseMonthlyLimitExceededMessage(rawMsg);
+                if (parsed) {
+                    errObj.limitDetails = parsed;
+                }
+                throw errObj;
+            }
             if (rawMsg.includes('DELIVERY_DISABLED_OR_ADDRESS_MISSING')) {
                 throw new Error('DELIVERY_DISABLED_OR_ADDRESS_MISSING: El socio no tiene envíos habilitados o falta dirección/localidad.');
             }

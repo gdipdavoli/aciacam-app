@@ -53,7 +53,7 @@ export async function GET(
             supabaseAdmin.from('global_configs').select('key, value'),
             supabaseAdmin
                 .from('pedidos')
-                .select('id, estado, archivado, fecha_entrega_efectiva, items')
+                .select('id, estado, archivado, quota_month_start, fecha_entrega_efectiva, created_at, items')
                 .eq('socio_id', id)
                 .neq('estado', 'cancelado'),
             supabaseAdmin.from('products').select('id, tipo, peso_gramos, nombre'),

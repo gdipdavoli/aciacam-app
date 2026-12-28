@@ -1,5 +1,12 @@
 import { requireStaff } from '@/app/lib/api-auth';
 import { shiftDateKey } from '@/helpers/orderDateHelpers';
+import {
+    computeMonthlyDispensationSummaryForMonth,
+    getSanLuisMonthBounds,
+    MonthlyLimitConfigInput,
+    resolveMonthlyLimit,
+    resolveOrderQuotaMonthKey,
+} from '@/app/lib/monthly-dispensation';
 import { createClient } from '@supabase/supabase-js';
 import { NextResponse } from 'next/server';
 
@@ -244,10 +251,102 @@ export async function GET(request: Request) {
             }
         }
 
+        const socioIds = Array.from(
+            new Set(
+                typedPedidos
+                    .map((p: any) => p.socio_id)
+                    .filter((sid: unknown): sid is string => typeof sid === 'string' && sid.length > 0)
+            )
+        );
+
+        const currentMonthKey = getSanLuisMonthBounds().monthKey;
+        const quotaCache = new Map<string, any>();
+
+        if (socioIds.length > 0) {
+            const [{ data: cfgRows }, { data: socioRows }, { data: socioOrders }, { data: allProducts }] = await Promise.all([
+                supabaseAdmin.from('global_configs').select('key, value'),
+                supabaseAdmin
+                    .from('socios')
+                    .select('id, limite_mensual_modo, limite_mensual_gramos')
+                    .in('id', socioIds),
+                supabaseAdmin
+                    .from('pedidos')
+                    .select('id, socio_id, estado, archivado, quota_month_start, fecha_entrega_efectiva, created_at, items')
+                    .in('socio_id', socioIds)
+                    .neq('estado', 'cancelado'),
+                supabaseAdmin
+                    .from('products')
+                    .select('id, tipo, peso_gramos, nombre'),
+            ]);
+
+            const cfgObj: MonthlyLimitConfigInput = {};
+            for (const row of cfgRows || []) {
+                (cfgObj as any)[row.key] = row.value;
+            }
+
+            const fallbackProdMap = new Map<string, { tipo?: string; peso_gramos?: number; nombre?: string }>();
+            for (const prod of allProducts || []) {
+                fallbackProdMap.set(prod.id, prod);
+                if (!catalogMap.has(prod.id) && prod.nombre) {
+                    catalogMap.set(prod.id, prod.nombre);
+                }
+            }
+
+            const socioLimitMap = new Map<string, { limite_mensual_modo?: string | null; limite_mensual_gramos?: number | null }>();
+            for (const s of socioRows || []) {
+                socioLimitMap.set(s.id, s);
+            }
+
+            const ordersBySocio = new Map<string, any[]>();
+            for (const ord of socioOrders || []) {
+                const arr = ordersBySocio.get(ord.socio_id) || [];
+                arr.push(ord);
+                ordersBySocio.set(ord.socio_id, arr);
+            }
+
+            for (const p of typedPedidos) {
+                const sid = p.socio_id;
+                if (!sid) continue;
+                const mKey = resolveOrderQuotaMonthKey(p) || currentMonthKey;
+                const cacheKey = `${sid}:${mKey}`;
+                if (quotaCache.has(cacheKey)) continue;
+
+                const sRow = socioLimitMap.get(sid);
+                const limitResolution = resolveMonthlyLimit({
+                    globalConfigs: cfgObj,
+                    individualLimitGrams: sRow?.limite_mensual_gramos,
+                    limiteMensualModo: sRow?.limite_mensual_modo,
+                });
+                const summary = computeMonthlyDispensationSummaryForMonth({
+                    orders: ordersBySocio.get(sid) || [],
+                    limitResolution,
+                    monthKey: mKey,
+                    fallbackProductMap: fallbackProdMap,
+                });
+                const totalCommittedGrams = Number((summary.dispensedGrams + summary.pendingGrams).toFixed(2));
+                quotaCache.set(cacheKey, {
+                    monthKey: summary.monthKey,
+                    monthLabel: summary.monthLabel,
+                    isHistoricalMonth: summary.monthKey !== currentMonthKey,
+                    effectiveLimitGrams: summary.limitGrams,
+                    dispensedGrams: summary.dispensedGrams,
+                    pendingGrams: summary.pendingGrams,
+                    totalCommittedGrams,
+                    availableGrams: summary.availableAfterPendingGrams,
+                    dispensedPercent: summary.dispensedPercent,
+                    pendingPercent: summary.pendingPercent,
+                    limitMode: summary.limitResolution.source,
+                });
+            }
+        }
+
         const enrichedPedidos = typedPedidos.map((p: any) => {
-            if (!Array.isArray(p.items)) return p;
+            const mKey = resolveOrderQuotaMonthKey(p) || currentMonthKey;
+            const monthlyQuota = p.socio_id ? (quotaCache.get(`${p.socio_id}:${mKey}`) ?? null) : null;
+            if (!Array.isArray(p.items)) return { ...p, monthlyQuota };
             return {
                 ...p,
+                monthlyQuota,
                 items: p.items.map((it: RawOrderItem) => {
                     const pid = it.productoId || it.producto_id || it.id || '';
                     const originalName = (typeof it.productoNombre === 'string' && it.productoNombre.trim())

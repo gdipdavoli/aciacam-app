@@ -43,6 +43,13 @@ export async function POST(request:NextRequest) {
           p_slot_id:d.slotId || null,p_observaciones:d.observaciones || null
         });
         if(error) {
+            if (/MONTHLY_LIMIT_EXCEEDED/i.test(error.message || '')) {
+                return respond({
+                    code: 'MONTHLY_LIMIT_EXCEEDED',
+                    error: 'El pedido supera el límite mensual vigente considerando tus dispensas y pedidos pendientes.',
+                    operation_state: 'FAILED'
+                }, 409);
+            }
             const known=['22023','23505','42501','P0001'].includes(error.code || '');
             return respond({code:known?'ORDER_REJECTED':'ORDER_RESULT_UNCERTAIN',operation_state:known?'FAILED':'UNCERTAIN'},known?409:502);
         }

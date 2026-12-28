@@ -1,0 +1,347 @@
+import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as crypto from 'node:crypto';
+import { createClient } from '@supabase/supabase-js';
+import {
+  computeMonthlyDispensationSummaryForMonth,
+  resolveOrderQuotaMonthKey,
+} from '../app/lib/monthly-dispensation';
+
+function loadIntegrationEnv(): Record<string, string> {
+  const candidates = [
+    path.join(process.cwd(), '.env.integration.local'),
+    path.join('C:\\Users\\gdipd\\Documents\\Proyectos\\aciacam-app', '.env.integration.local'),
+  ];
+  const envPath = candidates.find((p) => fs.existsSync(p));
+  if (!envPath) throw new Error('No se encontró .env.integration.local');
+  const out: Record<string, string> = {};
+  for (const line of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const eq = t.indexOf('=');
+    if (eq === -1) continue;
+    let v = t.slice(eq + 1).trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    out[t.slice(0, eq).trim()] = v;
+  }
+  return out;
+}
+
+async function main() {
+  const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:3003';
+  const env = loadIntegrationEnv();
+  const url = env.NEXT_PUBLIC_SUPABASE_URL;
+  const anonKey = env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY;
+  assert.ok(url?.includes('uqwuhjxzazsexuvqxmfm'), 'ABORTAR: solo Integration autorizado');
+  assert.ok(!url.includes('wfzbkcdmlcrjyrtauccu'), 'ABORTAR: Producción prohibida');
+
+  // Unit check: historical vs cross-month period resolution
+  assert.equal(
+    resolveOrderQuotaMonthKey({
+      quota_month_start: '2026-11-01',
+      fecha_entrega_efectiva: '2026-12-05T15:00:00Z',
+      created_at: '2026-11-28T15:00:00Z',
+      estado: 'retirado',
+    }),
+    '2026-11'
+  );
+  assert.equal(
+    resolveOrderQuotaMonthKey({
+      quota_month_start: null,
+      fecha_entrega_efectiva: '2026-11-10T15:00:00Z',
+      created_at: '2026-11-09T15:00:00Z',
+      estado: 'retirado',
+    }),
+    '2026-11'
+  );
+  const novSummary = computeMonthlyDispensationSummaryForMonth({
+    orders: [
+      {
+        id: 'h1',
+        estado: 'retirado',
+        quota_month_start: null,
+        fecha_entrega_efectiva: '2026-11-10T15:00:00Z',
+        items: [{ productoId: 'p5', cantidad: 1, peso_gramos: 5 }],
+      },
+      {
+        id: 'c1',
+        estado: 'listo_para_retiro',
+        quota_month_start: '2026-11-01',
+        created_at: '2026-11-25T15:00:00Z',
+        items: [{ productoId: 'p5', cantidad: 1, peso_gramos: 5 }],
+      },
+    ],
+    limitResolution: {
+      effectiveLimitGrams: 20,
+      generalLimitGrams: 40,
+      individualLimitGrams: 20,
+      membershipLimitGrams: null,
+      limitMode: 'individual',
+      transitory: { active: false, grams: null, startDate: null, endDate: null, inEffect: false },
+      source: 'individual',
+    },
+    monthKey: '2026-11',
+  });
+  assert.equal(novSummary.dispensedGrams, 5);
+  assert.equal(novSummary.pendingGrams, 5);
+  assert.equal(novSummary.availableAfterPendingGrams, 10);
+  console.log('✓ Unit tests: período de imputación histórico y listo_para_retiro OK');
+
+  const sb = createClient(url, serviceKey, { auth: { autoRefreshToken: false, persistSession: false } });
+  const tag = `mejlim04${Date.now()}`;
+
+  const createdOrderIds: string[] = [];
+  const createdSocioIds: string[] = [];
+  const createdProdIds: string[] = [];
+  const createdAuthIds: string[] = [];
+
+  try {
+    // Admin & Socio users
+    const adminEmail = `adm_${tag}@example.invalid`;
+    const adminPass = `Adm_${crypto.randomUUID().slice(0, 8)}!`;
+    const { data: aAuth } = await sb.auth.admin.createUser({
+      email: adminEmail, password: adminPass, email_confirm: true, app_metadata: { role: 'admin' },
+    });
+    createdAuthIds.push(aAuth.user!.id);
+    const { data: exAdm } = await sb.from('socios').select('id').eq('auth_user_id', aAuth.user!.id);
+    const adminSocioId = exAdm?.[0]?.id || crypto.randomUUID();
+    createdSocioIds.push(adminSocioId);
+    if (exAdm && exAdm.length > 0) {
+      await sb.from('socios').update({ rol: 'admin', status: 'active', bloqueado: false }).eq('id', adminSocioId);
+    } else {
+      await sb.from('socios').insert({
+        id: adminSocioId, auth_user_id: aAuth.user!.id, nombre: 'Adm', apellido: tag,
+        dni: String(81000000 + Math.floor(Math.random() * 900000)), email: adminEmail,
+        rol: 'admin', status: 'active', bloqueado: false,
+      });
+    }
+
+    const socioEmail = `soc_${tag}@example.invalid`;
+    const socioPass = `Soc_${crypto.randomUUID().slice(0, 8)}!`;
+    const { data: sAuth } = await sb.auth.admin.createUser({
+      email: socioEmail, password: socioPass, email_confirm: true,
+    });
+    createdAuthIds.push(sAuth.user!.id);
+    const { data: exSoc } = await sb.from('socios').select('id').eq('auth_user_id', sAuth.user!.id);
+    const socioId = exSoc?.[0]?.id || crypto.randomUUID();
+    createdSocioIds.push(socioId);
+    const socData = {
+      nombre: 'Soc', apellido: tag,
+      dni: String(82000000 + Math.floor(Math.random() * 900000)),
+      email: socioEmail, rol: 'socio', status: 'active', bloqueado: false,
+      reprocann_estado: 'vigente', reprocann_fecha_alta: '2025-01-01', reprocann_fecha_vencimiento: '2027-12-31',
+      limite_mensual_modo: 'individual', limite_mensual_gramos: 20,
+    };
+    if (exSoc && exSoc.length > 0) {
+      await sb.from('socios').update(socData).eq('id', socioId);
+    } else {
+      await sb.from('socios').insert({ id: socioId, auth_user_id: sAuth.user!.id, ...socData });
+    }
+
+    const sbAdm = createClient(url, anonKey, { auth: { autoRefreshToken: false, persistSession: false } });
+    const { data: admSignIn } = await sbAdm.auth.signInWithPassword({ email: adminEmail, password: adminPass });
+    const admToken = admSignIn.session!.access_token;
+    await sbAdm.auth.setSession({ access_token: admToken, refresh_token: admSignIn.session!.refresh_token });
+
+    const sbSoc = createClient(url, anonKey, { auth: { autoRefreshToken: false, persistSession: false } });
+    const { data: socSignIn } = await sbSoc.auth.signInWithPassword({ email: socioEmail, password: socioPass });
+    const socToken = socSignIn.session!.access_token;
+    await sbSoc.auth.setSession({ access_token: socToken, refresh_token: socSignIn.session!.refresh_token });
+
+    const { data: p5 } = await sb.from('products').insert({
+      nombre: `Flor 5G ${tag}`, tipo: 'flor', categoria: 'Sativa', descripcion: 'Test',
+      peso_gramos: 5, precio: 65000, stock_disponible: 50, activo: true,
+    }).select('*').single();
+    createdProdIds.push(p5.id);
+
+    // 1. Concurrent socio order creation: 2 x 15g (3 x 5g) simultaneously on 20g limit -> 1 succeeds, 1 fails
+    const concId1 = crypto.randomUUID();
+    const concId2 = crypto.randomUUID();
+    createdOrderIds.push(concId1, concId2);
+    const [res1, res2] = await Promise.all([
+      sbAdm.from('pedidos').insert({
+        id: concId1,
+        socio_id: socioId,
+        estado: 'pendiente',
+        tipo_pedido: 'retiro_sede',
+        origen: 'admin',
+        created_by_user_id: aAuth.user!.id,
+        total: 195000,
+        idempotency_key: crypto.randomUUID(),
+        items: [{ productoId: p5.id, productoNombre: p5.nombre, tipo: 'flor', peso_gramos: 5, cantidad: 3, precioUnitario: 65000 }],
+      }),
+      sbAdm.from('pedidos').insert({
+        id: concId2,
+        socio_id: socioId,
+        estado: 'pendiente',
+        tipo_pedido: 'retiro_sede',
+        origen: 'admin',
+        created_by_user_id: aAuth.user!.id,
+        total: 195000,
+        idempotency_key: crypto.randomUUID(),
+        items: [{ productoId: p5.id, productoNombre: p5.nombre, tipo: 'flor', peso_gramos: 5, cantidad: 3, precioUnitario: 65000 }],
+      }),
+    ]);
+
+    const okPair = [
+      { id: concId1, res: res1 },
+      { id: concId2, res: res2 },
+    ].filter((x) => !x.res.error);
+    const errRes = [res1, res2].filter((r) => r.error && /MONTHLY_LIMIT_EXCEEDED/i.test(r.error.message));
+    if (okPair.length !== 1) {
+      const [{ data: dbgSoc }, { data: dbgOrds, error: dbgOrdsErr }] = await Promise.all([
+        sb.from('socios').select('id, limite_mensual_modo, limite_mensual_gramos').eq('id', socioId).single(),
+        sb.from('pedidos').select('id, estado, created_at, items').eq('socio_id', socioId),
+      ]);
+      console.error('CONCURRENT_DEBUG:', { res1, res2, dbgSoc, dbgOrds, dbgOrdsErr });
+    }
+    assert.equal(okPair.length, 1, 'Exactamente 1 de las 2 solicitudes concurrentes debe crearse');
+    assert.equal(errRes.length, 1, 'La segunda solicitud concurrente debe rechazarse con MONTHLY_LIMIT_EXCEEDED');
+    const order1Id = okPair[0].id;
+    createdOrderIds.push(order1Id);
+
+    const { data: prodAfterConc } = await sb.from('products').select('stock_disponible').eq('id', p5.id).single();
+    assert.equal(Number(prodAfterConc!.stock_disponible), 47, 'Solo debe reservarse stock del pedido aceptado (50 - 3 = 47)');
+    console.log('✓ Test 1: Solicitudes simultáneas (2 x 15g en límite 20g) -> 1 aceptada, 1 rechazada, stock 47 OK');
+
+    // 2. Edit order1Id: 3->4 (20g <= 20g) succeeds; 4->5 (25g > 20g) fails 409
+    const rEditOk = await fetch(`${BASE_URL}/api/admin/pedidos/${order1Id}/items`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admToken}` },
+      body: JSON.stringify({ items: [{ productoId: p5.id, cantidad: 4 }] }),
+    });
+    assert.equal(rEditOk.status, 200);
+
+    const rEditFail = await fetch(`${BASE_URL}/api/admin/pedidos/${order1Id}/items`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admToken}` },
+      body: JSON.stringify({ items: [{ productoId: p5.id, cantidad: 5 }] }),
+    });
+    assert.equal(rEditFail.status, 409);
+    console.log('✓ Test 2: Edición dentro de cupo (20g) OK y ampliación sobre cupo (25g) rechazada 409 OK');
+
+    // 3. Cancel order1Id -> frees quota & stock (stock back to 50)
+    const { error: cancelErr } = await sbAdm.rpc('cancelar_pedido_administrativo_transaccional', {
+      p_pedido_id: order1Id,
+      p_motivo: 'Test cancelación MEJ-LIM-04',
+    });
+    assert.ifError(cancelErr);
+    const { data: prodAfterCancel } = await sb.from('products').select('stock_disponible').eq('id', p5.id).single();
+    assert.equal(Number(prodAfterCancel!.stock_disponible), 50);
+
+    // Now socio can create a new 20g order!
+    const { data: ord2Res, error: ord2Err } = await sbAdm.from('pedidos').insert({
+      id: crypto.randomUUID(),
+      socio_id: socioId,
+      estado: 'pendiente',
+      tipo_pedido: 'retiro_sede',
+      origen: 'admin',
+      created_by_user_id: aAuth.user!.id,
+      total: 260000,
+      idempotency_key: crypto.randomUUID(),
+      items: [{ productoId: p5.id, productoNombre: p5.nombre, tipo: 'flor', peso_gramos: 5, cantidad: 4, precioUnitario: 65000 }],
+    }).select('id').single();
+    assert.ifError(ord2Err);
+    const order2Id = ord2Res!.id;
+    createdOrderIds.push(order2Id);
+    console.log('✓ Test 3: Cancelación libera cupo y stock, permitiendo nueva solicitud de 20g OK');
+
+    // 4. Ordinary delivery of reserved 20g order -> transitions pending->retirado without double-counting
+    const { error: del2Err } = await sbAdm.rpc('confirm_order_payment_command', {
+      p_command_id: crypto.randomUUID(),
+      p_order_id: order2Id,
+      p_target_status: 'retirado',
+      p_payments: [{ monto: 260000, medio_de_pago: 'efectivo', concepto: 'Aporte' }],
+      p_actor_id: aAuth.user!.id,
+    });
+    assert.ifError(del2Err);
+    console.log('✓ Test 4: Entrega ordinaria transforma 20g pendiente en 20g dispensado sin doble conteo OK');
+
+    // 5. Cross-month order: created in prior month (2026-11) & delivered now -> does NOT consume current month quota
+    const prevMonthOrderId = crypto.randomUUID();
+    createdOrderIds.push(prevMonthOrderId);
+    const { error: pmInsErr } = await sbAdm.from('pedidos').insert({
+      id: prevMonthOrderId, socio_id: socioId, estado: 'pendiente', tipo_pedido: 'retiro_sede',
+      origen: 'admin', created_by_user_id: aAuth.user!.id, total: 65000,
+      quota_month_start: '2026-11-01',
+      items: [{ productoId: p5.id, productoNombre: p5.nombre, cantidad: 1, peso_gramos: 5, precioUnitario: 65000 }],
+    });
+    assert.ifError(pmInsErr);
+    const { error: pmDelErr } = await sbAdm.rpc('confirm_order_payment_command', {
+      p_command_id: crypto.randomUUID(),
+      p_order_id: prevMonthOrderId,
+      p_target_status: 'retirado',
+      p_payments: [],
+      p_actor_id: aAuth.user!.id,
+    });
+    assert.ifError(pmDelErr);
+    console.log('✓ Test 5: Pedido de mes anterior (2026-11) entregado hoy conserva imputación 2026-11 sin afectar mes actual OK');
+
+    // 6. Batch GET /api/admin/pedidos returns monthlyQuota without N+1
+    const rList = await fetch(`${BASE_URL}/api/admin/pedidos?status=all&search=${encodeURIComponent(tag)}&limit=15`, {
+      headers: { Authorization: `Bearer ${admToken}` },
+    });
+    assert.equal(rList.status, 200);
+    const listJson = await rList.json();
+    assert.ok(Array.isArray(listJson.pedidos) && listJson.pedidos.length >= 2);
+    const rowCurr = listJson.pedidos.find((o: any) => o.id === order2Id);
+    const rowHist = listJson.pedidos.find((o: any) => o.id === prevMonthOrderId);
+    assert.ok(rowCurr?.monthlyQuota && rowCurr.monthlyQuota.dispensedGrams === 20 && rowCurr.monthlyQuota.isHistoricalMonth === false);
+    assert.ok(rowHist?.monthlyQuota && rowHist.monthlyQuota.monthKey === '2026-11' && rowHist.monthlyQuota.isHistoricalMonth === true);
+    console.log('✓ Test 6: GET /api/admin/pedidos en lote incluye monthlyQuota actual e histórico OK');
+
+    // 7. Admin physical regularization still works above limit
+    const regOrderId = crypto.randomUUID();
+    createdOrderIds.push(regOrderId);
+    // Insert pending in 2026-10 first? No, socio already has 20g in current month, so ordinary insert in current month is blocked;
+    // Test regularization on an existing pending order from prior month or when limit was lowered after creation:
+    await sb.from('socios').update({ limite_mensual_gramos: 25 }).eq('id', socioId);
+    await sbAdm.from('pedidos').insert({
+      id: regOrderId, socio_id: socioId, estado: 'pendiente', tipo_pedido: 'retiro_sede',
+      origen: 'admin', created_by_user_id: aAuth.user!.id, total: 65000,
+      items: [{ productoId: p5.id, productoNombre: p5.nombre, cantidad: 1, peso_gramos: 5, precioUnitario: 65000 }],
+    });
+    // Lower limit to 20g after creation, then regularize physical delivery
+    await sb.from('socios').update({ limite_mensual_gramos: 20 }).eq('id', socioId);
+    await new Promise((r) => setTimeout(r, 1500));
+    const rReg = await fetch(`${BASE_URL}/api/admin/pedidos/${regOrderId}/regularize-physical-delivery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admToken}` },
+      body: JSON.stringify({
+        confirm_occurred: true,
+        target_status: 'retirado',
+        physical_delivered_at: new Date(Date.now() - 100).toISOString(),
+        reason: 'Entrega física real por encima del límite MEJ-LIM-04',
+        evidence_ref: 'CUADERNO-MEJ-LIM-04',
+        command_id: crypto.randomUUID(),
+        payments: [{ amount: 65000, method: 'efectivo', concepto: 'aporte_sostenimiento' }],
+        duplicate_reviewed: true,
+      }),
+    });
+    if (rReg.status !== 200) {
+      console.error('REG_DEBUG:', rReg.status, await rReg.json().catch(() => ({})));
+    }
+    assert.equal(rReg.status, 200);
+    console.log('✓ Test 7: Regularización administrativa auditada operativa por encima del límite OK');
+
+    console.log('=== MEJ-LIM-04 FULL INTEGRATION SUITE: ALL PASS ===');
+  } finally {
+    if (createdOrderIds.length > 0) {
+      await sb.from('pagos').delete().in('pedido_id', createdOrderIds);
+      await sb.from('pedidos').delete().in('id', createdOrderIds);
+    }
+    if (createdSocioIds.length > 0) {
+      await sb.from('socios').delete().in('id', createdSocioIds);
+    }
+    if (createdProdIds.length > 0) {
+      await sb.from('products').delete().in('id', createdProdIds);
+    }
+    for (const uid of createdAuthIds) {
+      await sb.auth.admin.deleteUser(uid);
+    }
+  }
+}
+
+main().catch((e) => { console.error(e); process.exit(1); });

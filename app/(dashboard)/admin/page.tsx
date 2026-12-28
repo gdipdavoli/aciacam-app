@@ -934,6 +934,34 @@ export default function AdminOrdersPage() {
                                                             Archivado
                                                         </span>
                                                     )}
+                                                    {(order as any).monthlyQuota && (() => {
+                                                        const q = (order as any).monthlyQuota;
+                                                        return (
+                                                            <div
+                                                                className="w-full max-w-[160px] mt-0.5 space-y-0.5"
+                                                                title={`Cupo ${q.monthLabel}: ${q.dispensedGrams}g dispensados + ${q.pendingGrams}g pendientes / ${q.effectiveLimitGrams}g límite (Disponible: ${q.availableGrams}g)`}
+                                                            >
+                                                                <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden flex">
+                                                                    <div
+                                                                        className="h-full bg-emerald-500"
+                                                                        style={{ width: `${q.dispensedPercent}%` }}
+                                                                    />
+                                                                    <div
+                                                                        className="h-full bg-amber-400"
+                                                                        style={{ width: `${q.pendingPercent}%` }}
+                                                                    />
+                                                                </div>
+                                                                <div className="text-[10px] leading-tight text-muted-foreground tabular-nums">
+                                                                    <span className="font-semibold text-foreground">{q.totalCommittedGrams}</span>/{q.effectiveLimitGrams}g · Disp: <span className={q.availableGrams <= 0 ? 'font-bold text-amber-700 dark:text-amber-300' : 'font-semibold text-emerald-700 dark:text-emerald-300'}>{q.availableGrams}g</span>
+                                                                    {q.isHistoricalMonth && (
+                                                                        <span className="block text-[9px] text-muted-foreground/80">
+                                                                            Período {q.monthLabel}
+                                                                        </span>
+                                                                    )}
+                                                                </div>
+                                                            </div>
+                                                        );
+                                                    })()}
                                                 </div>
                                             </td>
 

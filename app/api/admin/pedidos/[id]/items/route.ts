@@ -135,7 +135,17 @@ export async function PATCH(
             .single();
 
         if (updateErr) {
-            return NextResponse.json({ error: updateErr.message || 'Error al actualizar los ítems del pedido.' }, { status: 400 });
+            const msg = updateErr.message || 'Error al actualizar los ítems del pedido.';
+            const isLimit = /MONTHLY_LIMIT_EXCEEDED/i.test(msg);
+            return NextResponse.json(
+                {
+                    code: isLimit ? 'MONTHLY_LIMIT_EXCEEDED' : undefined,
+                    error: isLimit
+                        ? 'La modificación excede el límite mensual vigente considerando dispensas y pedidos activos del socio.'
+                        : msg,
+                },
+                { status: isLimit ? 409 : 400 }
+            );
         }
 
         const { data: actorSocio } = await supabaseAdmin
