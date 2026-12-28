@@ -33,8 +33,10 @@ import {
     Check,
     X,
     Eye,
+    ClipboardCheck,
     MoreVertical
 } from 'lucide-react';
+import { RegularizeWithoutOrderModal } from '@/app/components/admin/RegularizeWithoutOrderModal';
 import PaymentRegistrationModal from '@/app/components/admin/PaymentRegistrationModal';
 
 export default function AdminOrdersPage() {
@@ -148,6 +150,7 @@ export default function AdminOrdersPage() {
     // Modales de archivado
     const [archiveModalTarget, setArchiveModalTarget] = useState<{ id: string; socioNombre?: string; archivado: boolean } | null>(null);
     const [showBulkArchiveModal, setShowBulkArchiveModal] = useState(false);
+    const [showNoOrderRegularizeModal, setShowNoOrderRegularizeModal] = useState(false);
     const [archiveActionLoading, setArchiveActionLoading] = useState(false);
 
     // Función para actualizar URL y disparar fetch
@@ -454,6 +457,17 @@ export default function AdminOrdersPage() {
                         <Plus size={18} />
                         <span>Nueva Dispensa</span>
                     </button>
+
+                    {user?.rol === 'admin' && (
+                        <button
+                            onClick={() => setShowNoOrderRegularizeModal(true)}
+                            className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200 hover:bg-amber-500/20 transition-colors"
+                            title="Registrar una entrega física ya realizada cuando no existía pedido previo"
+                        >
+                            <ClipboardCheck size={15} />
+                            <span>Registrar entrega ya realizada sin pedido previo</span>
+                        </button>
+                    )}
 
                     {/* Acciones Secundarias (Desktop) */}
                     <div className="hidden md:flex items-center gap-2">
@@ -1514,6 +1528,13 @@ export default function AdminOrdersPage() {
                     </div>
                 </div>
             )}
+            <RegularizeWithoutOrderModal
+                isOpen={showNoOrderRegularizeModal}
+                onClose={() => setShowNoOrderRegularizeModal(false)}
+                onSuccess={async () => {
+                    await fetchOrders();
+                }}
+            />
         </div>
     );
 }

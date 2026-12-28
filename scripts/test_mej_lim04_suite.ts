@@ -429,6 +429,180 @@ async function main() {
     assert.ok(janListRow?.monthlyQuota && janListRow.monthlyQuota.monthKey === '2027-01' && janListRow.monthlyQuota.pendingGrams === 20 && janListRow.monthlyQuota.dispensedGrams === 0);
     console.log('✓ Test 8: Pedidos de diciembre editados, cancelados y entregados en enero conservan 2026-12 sin duplicar ni afectar 2027-01 OK');
 
+    // 9. Regularización administrativa sin pedido previo (límite excedido, rechazo no-admin, idempotencia, duplicados, stock/pagos/período)
+    const { data: prodBeforeNoOrd } = await sb.from('products').select('stock_disponible').eq('id', p5.id).single();
+    const stockBeforeNoOrd = Number(prodBeforeNoOrd?.stock_disponible || 0);
+
+    // 9a) Rechazo para socio (API 403 y RPC directa 42501)
+    const rSocNoOrd = await fetch(`${BASE_URL}/api/admin/pedidos/regularize-physical-delivery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${socToken}` },
+      body: JSON.stringify({
+        socio_id: socioId,
+        tipo_pedido: 'retiro_sede',
+        target_status: 'retirado',
+        items: [{ productoId: p5.id, cantidad: 1 }],
+        physical_delivered_at: new Date(Date.now() - 120_000).toISOString(),
+        reason: 'Intento socio',
+        evidence_ref: 'SOC-1',
+        confirm_occurred: true,
+      }),
+    });
+    assert.equal(rSocNoOrd.status, 403);
+
+    const { error: rpcSocErr } = await sbSoc.rpc('admin_create_and_regularize_physical_delivery', {
+      p_socio_id: socioId,
+      p_tipo_pedido: 'retiro_sede',
+      p_target_status: 'retirado',
+      p_items: [{ productoId: p5.id, cantidad: 1 }],
+      p_physical_delivered_at: new Date(Date.now() - 120_000).toISOString(),
+      p_reason: 'Intento directo socio',
+      p_evidence_ref: 'SOC-RPC',
+      p_confirm_occurred: true,
+    });
+    assert.ok(rpcSocErr && /UNAUTHORIZED|42501/i.test(rpcSocErr.message), `Socio RPC debe fallar: ${rpcSocErr?.message}`);
+
+    // 9b) Rechazo para staff (API 403)
+    const staffEmail = `stf_${tag}@example.invalid`;
+    const staffPass = `Stf_${crypto.randomUUID().slice(0, 8)}!`;
+    const { data: stfAuth } = await sb.auth.admin.createUser({
+      email: staffEmail, password: staffPass, email_confirm: true, app_metadata: { role: 'staff' },
+    });
+    createdAuthIds.push(stfAuth.user!.id);
+    const { data: exStf } = await sb.from('socios').select('id').eq('auth_user_id', stfAuth.user!.id);
+    const staffSocioId = exStf?.[0]?.id || crypto.randomUUID();
+    createdSocioIds.push(staffSocioId);
+    if (exStf && exStf.length > 0) {
+      await sb.from('socios').update({ rol: 'staff', status: 'active', bloqueado: false }).eq('id', staffSocioId);
+    } else {
+      await sb.from('socios').insert({
+        id: staffSocioId, auth_user_id: stfAuth.user!.id, nombre: 'Staff', apellido: tag,
+        dni: String(93000000 + Math.floor(Math.random() * 6000000)), email: staffEmail,
+        status: 'active', rol: 'staff', bloqueado: false,
+      });
+    }
+    const sbStf = createClient(url, anonKey, { auth: { autoRefreshToken: false, persistSession: false } });
+    const { data: stfSign } = await sbStf.auth.signInWithPassword({ email: staffEmail, password: staffPass });
+    const rStfNoOrd = await fetch(`${BASE_URL}/api/admin/pedidos/regularize-physical-delivery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${stfSign.session!.access_token}` },
+      body: JSON.stringify({
+        socio_id: socioId,
+        tipo_pedido: 'retiro_sede',
+        target_status: 'retirado',
+        items: [{ productoId: p5.id, cantidad: 1 }],
+        physical_delivered_at: new Date(Date.now() - 120_000).toISOString(),
+        reason: 'Intento staff',
+        evidence_ref: 'STF-1',
+        confirm_occurred: true,
+      }),
+    });
+    assert.equal(rStfNoOrd.status, 403);
+
+    // 9c) Socio sigue bloqueado para pedido ordinario fuera de límite
+    const { error: ordBlockErr } = await sbSoc.from('pedidos').insert({
+      id: crypto.randomUUID(),
+      socio_id: socioId,
+      estado: 'pendiente',
+      tipo_pedido: 'retiro_sede',
+      origen: 'socio',
+      created_by_user_id: sAuth.user!.id,
+      total: 65000,
+      items: [{ productoId: p5.id, productoNombre: p5.nombre, tipo: 'flor', peso_gramos: 5, cantidad: 1, precioUnitario: 65000 }],
+    });
+    assert.ok(ordBlockErr && /MONTHLY_LIMIT_EXCEEDED/i.test(ordBlockErr.message), `Socio INSERT ordinario debe fallar por límite: ${ordBlockErr?.message}`);
+
+    // 9d) Admin registra entrega física sin pedido previo por encima del límite (25g + 5g = 30g > 20g) con aporte y command_id idempotente
+    const noOrdCmdId = crypto.randomUUID();
+    const noOrdDeliveredAt = new Date(Date.now() - 90_000).toISOString();
+    const rNoOrdOk = await fetch(`${BASE_URL}/api/admin/pedidos/regularize-physical-delivery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admToken}` },
+      body: JSON.stringify({
+        socio_id: socioId,
+        tipo_pedido: 'retiro_sede',
+        target_status: 'retirado',
+        items: [{ productoId: p5.id, cantidad: 1 }],
+        physical_delivered_at: noOrdDeliveredAt,
+        reason: 'Entrega física en sede sin pedido previo en sistema',
+        evidence_ref: 'CUADERNO-NO-ORD-01',
+        confirm_occurred: true,
+        command_id: noOrdCmdId,
+        duplicate_reviewed: true,
+        payments: [{ monto: 65000, medio_de_pago: 'efectivo', referencia: 'REC-NO-ORD-1' }],
+      }),
+    });
+    assert.equal(rNoOrdOk.status, 200);
+    const noOrdJson = await rNoOrdOk.json();
+    assert.equal(noOrdJson.regularized, true);
+    assert.equal(noOrdJson.idempotent, false);
+    assert.equal(noOrdJson.without_prior_order, true);
+    assert.equal(noOrdJson.total, 65000);
+    assert.equal(noOrdJson.pagos_count, 1);
+    assert.equal(noOrdJson.pagos_sum, 65000);
+    createdOrderIds.push(noOrdJson.order_id);
+
+    const { data: prodAfterNoOrd } = await sb.from('products').select('stock_disponible').eq('id', p5.id).single();
+    assert.equal(Number(prodAfterNoOrd?.stock_disponible), stockBeforeNoOrd - 1);
+
+    const { data: noOrdRow } = await sb
+      .from('pedidos')
+      .select('estado, total, regularizado_fisicamente, fecha_entrega_efectiva, quota_month_start')
+      .eq('id', noOrdJson.order_id)
+      .single();
+    assert.equal(noOrdRow?.estado, 'retirado');
+    assert.equal(Number(noOrdRow?.total), 65000);
+    assert.equal(noOrdRow?.regularizado_fisicamente, true);
+    assert.ok(noOrdRow?.quota_month_start);
+
+    // 9e) Reintento idempotente con mismo command_id -> no duplica pedido, stock ni pagos
+    const rNoOrdRetry = await fetch(`${BASE_URL}/api/admin/pedidos/regularize-physical-delivery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admToken}` },
+      body: JSON.stringify({
+        socio_id: socioId,
+        tipo_pedido: 'retiro_sede',
+        target_status: 'retirado',
+        items: [{ productoId: p5.id, cantidad: 1 }],
+        physical_delivered_at: noOrdDeliveredAt,
+        reason: 'Entrega física en sede sin pedido previo en sistema',
+        evidence_ref: 'CUADERNO-NO-ORD-01',
+        confirm_occurred: true,
+        command_id: noOrdCmdId,
+        duplicate_reviewed: true,
+        payments: [{ monto: 65000, medio_de_pago: 'efectivo', referencia: 'REC-NO-ORD-1' }],
+      }),
+    });
+    assert.equal(rNoOrdRetry.status, 200);
+    const noOrdRetryJson = await rNoOrdRetry.json();
+    assert.equal(noOrdRetryJson.idempotent, true);
+    assert.equal(noOrdRetryJson.order_id, noOrdJson.order_id);
+
+    const { data: prodAfterRetry } = await sb.from('products').select('stock_disponible').eq('id', p5.id).single();
+    assert.equal(Number(prodAfterRetry?.stock_disponible), stockBeforeNoOrd - 1);
+    const { data: pagosNoOrd } = await sb.from('pagos').select('id, monto').eq('pedido_id', noOrdJson.order_id);
+    assert.equal((pagosNoOrd || []).length, 1);
+
+    // 9f) Prevención de duplicados +-24h con otro command_id sin duplicate_reviewed -> 409
+    const rNoOrdDup = await fetch(`${BASE_URL}/api/admin/pedidos/regularize-physical-delivery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admToken}` },
+      body: JSON.stringify({
+        socio_id: socioId,
+        tipo_pedido: 'retiro_sede',
+        target_status: 'retirado',
+        items: [{ productoId: p5.id, cantidad: 1 }],
+        physical_delivered_at: noOrdDeliveredAt,
+        reason: 'Segundo intento sin revisar duplicado',
+        evidence_ref: 'CUADERNO-NO-ORD-02',
+        confirm_occurred: true,
+        command_id: crypto.randomUUID(),
+        duplicate_reviewed: false,
+      }),
+    });
+    assert.equal(rNoOrdDup.status, 409);
+    console.log('✓ Test 9: Regularización sin pedido previo (límite excedido, rechazo socio/staff, idempotencia, duplicados +-24h, stock/pagos/período) OK');
+
     console.log('=== MEJ-LIM-04 FULL INTEGRATION SUITE: ALL PASS ===');
   } finally {
     if (createdOrderIds.length > 0) {
