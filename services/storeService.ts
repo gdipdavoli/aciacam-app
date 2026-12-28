@@ -191,7 +191,7 @@ const mapProductFromDB = (row: any): Producto => ({
 });
 
 // Helper to map DB Order
-const mapPedidoFromDB = (row: any): Pedido => ({
+export const mapPedidoFromDB = (row: any): Pedido => ({
     id: row.id,
     socioId: row.socio_id,
     tipoPedido: row.tipo_pedido,
@@ -214,7 +214,8 @@ const mapPedidoFromDB = (row: any): Pedido => ({
     updated_at: row.updated_at,
     fecha_entrega_efectiva: row.fecha_entrega_efectiva ?? null,
     regularizado_fisicamente: Boolean(row.regularizado_fisicamente),
-    regularizado_at: row.regularizado_at ?? null
+    regularizado_at: row.regularizado_at ?? null,
+    monthlyQuota: row.monthlyQuota ?? null
 } as any);
 
 const pendingPaymentCommands = new Map<string, { commandId: string; expiresAt: number }>();

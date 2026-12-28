@@ -290,7 +290,47 @@ async function main() {
     const rowHist = listJson.pedidos.find((o: any) => o.id === prevMonthOrderId);
     assert.ok(rowCurr?.monthlyQuota && rowCurr.monthlyQuota.dispensedGrams === 20 && rowCurr.monthlyQuota.isHistoricalMonth === false);
     assert.ok(rowHist?.monthlyQuota && rowHist.monthlyQuota.monthKey === '2026-11' && rowHist.monthlyQuota.isHistoricalMonth === true);
-    console.log('✓ Test 6: GET /api/admin/pedidos en lote incluye monthlyQuota actual e histórico OK');
+
+    // 6b. Regression: mapPedidoFromDB (usado por StoreService.getPedidosPaginated en /admin) preserva monthlyQuota en pedidos activos
+    const activePendId = crypto.randomUUID();
+    createdOrderIds.push(activePendId);
+    const { error: actPendErr } = await sbAdm.from('pedidos').insert({
+      id: activePendId, socio_id: socioId, estado: 'pendiente', tipo_pedido: 'retiro_sede',
+      origen: 'admin', created_by_user_id: aAuth.user!.id, total: 65000,
+      quota_month_start: null,
+      items: [{ productoId: p5.id, productoNombre: p5.nombre, cantidad: 1, peso_gramos: 5, precioUnitario: 65000 }],
+    });
+    // Socio already has 20g in current month on 20g limit; raise limit temporarily to 25g to insert active pending order
+    if (actPendErr) {
+      await sb.from('socios').update({ limite_mensual_gramos: 25 }).eq('id', socioId);
+      const { error: actPendErr2 } = await sbAdm.from('pedidos').insert({
+        id: activePendId, socio_id: socioId, estado: 'pendiente', tipo_pedido: 'retiro_sede',
+        origen: 'admin', created_by_user_id: aAuth.user!.id, total: 65000,
+        quota_month_start: null,
+        items: [{ productoId: p5.id, productoNombre: p5.nombre, cantidad: 1, peso_gramos: 5, precioUnitario: 65000 }],
+      });
+      assert.ifError(actPendErr2);
+    }
+    const rActive = await fetch(`${BASE_URL}/api/admin/pedidos?status=active&search=${encodeURIComponent(tag)}&limit=15`, {
+      headers: { Authorization: `Bearer ${admToken}` },
+    });
+    assert.equal(rActive.status, 200);
+    const activeJson = await rActive.json();
+    const rawActiveRow = (activeJson.pedidos || []).find((o: any) => o.id === activePendId);
+    assert.ok(rawActiveRow?.monthlyQuota, 'API /api/admin/pedidos?status=active debe devolver monthlyQuota');
+    process.env.NEXT_PUBLIC_SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || url;
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || anonKey;
+    const { mapPedidoFromDB } = await import('../services/storeService');
+    const mappedActiveRow: any = mapPedidoFromDB(rawActiveRow);
+    assert.ok(mappedActiveRow.monthlyQuota, 'mapPedidoFromDB debe preservar monthlyQuota para /admin');
+    assert.equal(mappedActiveRow.monthlyQuota.effectiveLimitGrams, 25);
+    assert.equal(mappedActiveRow.monthlyQuota.pendingGrams, 5);
+    assert.equal(mappedActiveRow.monthlyQuota.dispensedGrams, 20);
+    assert.equal(mappedActiveRow.monthlyQuota.availableGrams, 0);
+    // Cancel temporary active order and restore 20g limit so subsequent tests keep exact 20g baseline
+    await sbAdm.from('pedidos').update({ estado: 'cancelado' }).eq('id', activePendId);
+    await sb.from('socios').update({ limite_mensual_gramos: 20 }).eq('id', socioId);
+    console.log('✓ Test 6: GET /api/admin/pedidos en lote + mapPedidoFromDB preservan monthlyQuota en pedidos activos e históricos OK');
 
     // 7. Admin physical regularization still works above limit
     const regOrderId = crypto.randomUUID();
