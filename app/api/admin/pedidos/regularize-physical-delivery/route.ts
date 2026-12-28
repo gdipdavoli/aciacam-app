@@ -178,7 +178,17 @@ export async function POST(request: NextRequest) {
               }))
             : [];
 
-        const { data, error } = await supabaseAdmin.rpc('admin_create_and_regularize_physical_delivery', {
+        const authHeader = request.headers.get('authorization') || '';
+        const supabaseCaller = createClient(
+            process.env.NEXT_PUBLIC_SUPABASE_URL!,
+            process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+            {
+                global: { headers: authHeader ? { Authorization: authHeader } : {} },
+                auth: { autoRefreshToken: false, persistSession: false },
+            }
+        );
+
+        const { data, error } = await supabaseCaller.rpc('admin_create_and_regularize_physical_delivery', {
             p_socio_id: socioId,
             p_tipo_pedido: tipoPedido,
             p_target_status: targetStatus,

@@ -603,6 +603,98 @@ async function main() {
     assert.equal(rNoOrdDup.status, 409);
     console.log('✓ Test 9: Regularización sin pedido previo (límite excedido, rechazo socio/staff, idempotencia, duplicados +-24h, stock/pagos/período) OK');
 
+    // 10. Regularización sin pedido previo: aportes completos, parciales y pendientes sin duplicar stock ni pagos
+    const { data: stockStartRow } = await sb.from('products').select('stock_disponible').eq('id', p5.id).single();
+    const stockStart10 = Number(stockStartRow?.stock_disponible || 0);
+
+    // 10a) Aporte completo ($65.000 / $65.000)
+    const cmdFull = crypto.randomUUID();
+    const rFull = await fetch(`${BASE_URL}/api/admin/pedidos/regularize-physical-delivery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admToken}` },
+      body: JSON.stringify({
+        socio_id: socioId, tipo_pedido: 'retiro_sede', target_status: 'retirado',
+        items: [{ productoId: p5.id, cantidad: 1 }],
+        physical_delivered_at: new Date(Date.now() - 80_000).toISOString(),
+        reason: 'Prueba aporte completo', evidence_ref: 'PREFLIGHT-FULL',
+        confirm_occurred: true, command_id: cmdFull, duplicate_reviewed: true,
+        payments: [{ monto: 65000, medio_de_pago: 'efectivo', referencia: 'PF-FULL' }],
+      }),
+    });
+    assert.equal(rFull.status, 200);
+    const jFull = await rFull.json();
+    createdOrderIds.push(jFull.order_id);
+    assert.equal(jFull.total, 65000);
+    assert.equal(jFull.pagos_count, 1);
+    assert.equal(jFull.pagos_sum, 65000);
+
+    // 10b) Aporte parcial ($30.000 / $65.000 -> saldo $35.000) + reintento idempotente
+    const cmdPartial = crypto.randomUUID();
+    const rPartial = await fetch(`${BASE_URL}/api/admin/pedidos/regularize-physical-delivery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admToken}` },
+      body: JSON.stringify({
+        socio_id: socioId, tipo_pedido: 'retiro_sede', target_status: 'retirado',
+        items: [{ productoId: p5.id, cantidad: 1 }],
+        physical_delivered_at: new Date(Date.now() - 70_000).toISOString(),
+        reason: 'Prueba aporte parcial', evidence_ref: 'PREFLIGHT-PARTIAL',
+        confirm_occurred: true, command_id: cmdPartial, duplicate_reviewed: true,
+        payments: [{ monto: 30000, medio_de_pago: 'transferencia_galicia', referencia: 'PF-PART' }],
+      }),
+    });
+    assert.equal(rPartial.status, 200);
+    const jPartial = await rPartial.json();
+    createdOrderIds.push(jPartial.order_id);
+    assert.equal(jPartial.total, 65000);
+    assert.equal(jPartial.pagos_count, 1);
+    assert.equal(jPartial.pagos_sum, 30000);
+
+    const rPartialRetry = await fetch(`${BASE_URL}/api/admin/pedidos/regularize-physical-delivery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admToken}` },
+      body: JSON.stringify({
+        socio_id: socioId, tipo_pedido: 'retiro_sede', target_status: 'retirado',
+        items: [{ productoId: p5.id, cantidad: 1 }],
+        physical_delivered_at: new Date(Date.now() - 70_000).toISOString(),
+        reason: 'Prueba aporte parcial', evidence_ref: 'PREFLIGHT-PARTIAL',
+        confirm_occurred: true, command_id: cmdPartial, duplicate_reviewed: true,
+        payments: [{ monto: 30000, medio_de_pago: 'transferencia_galicia', referencia: 'PF-PART' }],
+      }),
+    });
+    assert.equal(rPartialRetry.status, 200);
+    const jPartialRetry = await rPartialRetry.json();
+    assert.equal(jPartialRetry.idempotent, true);
+    const { data: pagosPartial } = await sb.from('pagos').select('monto').eq('pedido_id', jPartial.order_id);
+    assert.equal((pagosPartial || []).length, 1);
+    assert.equal(Number(pagosPartial![0].monto), 30000);
+
+    // 10c) Aporte pendiente ($0 / $65.000 -> 0 pagos)
+    const rPending = await fetch(`${BASE_URL}/api/admin/pedidos/regularize-physical-delivery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admToken}` },
+      body: JSON.stringify({
+        socio_id: socioId, tipo_pedido: 'retiro_sede', target_status: 'retirado',
+        items: [{ productoId: p5.id, cantidad: 1 }],
+        physical_delivered_at: new Date(Date.now() - 60_000).toISOString(),
+        reason: 'Prueba aporte pendiente', evidence_ref: 'PREFLIGHT-PENDING',
+        confirm_occurred: true, command_id: crypto.randomUUID(), duplicate_reviewed: true,
+        payments: [],
+      }),
+    });
+    assert.equal(rPending.status, 200);
+    const jPending = await rPending.json();
+    createdOrderIds.push(jPending.order_id);
+    assert.equal(jPending.total, 65000);
+    assert.equal(jPending.pagos_count, 0);
+    assert.equal(jPending.pagos_sum, 0);
+    const { data: pagosPending } = await sb.from('pagos').select('id').eq('pedido_id', jPending.order_id);
+    assert.equal((pagosPending || []).length, 0);
+
+    // Stock total descontado debe ser exactamente 3 unidades (1 por cada pedido, sin duplicar en retry)
+    const { data: stockEndRow } = await sb.from('products').select('stock_disponible').eq('id', p5.id).single();
+    assert.equal(Number(stockEndRow?.stock_disponible), stockStart10 - 3);
+    console.log('✓ Test 10: Aportes completos, parciales y pendientes en regularización sin pedido previo OK (sin duplicar stock ni pagos)');
+
     console.log('=== MEJ-LIM-04 FULL INTEGRATION SUITE: ALL PASS ===');
   } finally {
     if (createdOrderIds.length > 0) {
