@@ -328,9 +328,23 @@ async function main() {
     assert.equal(mappedActiveRow.monthlyQuota.dispensedGrams, 20);
     assert.equal(mappedActiveRow.monthlyQuota.availableGrams, 0);
     // Cancel temporary active order and restore 20g limit so subsequent tests keep exact 20g baseline
-    await sbAdm.from('pedidos').update({ estado: 'cancelado' }).eq('id', activePendId);
+    // First test 6c: while socio is at 20g dispensed on 20g limit and has a pre-existing 5g pending order (temporarily created under 25g),
+    // reducing or keeping <=5g is ALLOWED even though 20g + 5g > 20g, while increasing to 10g is REJECTED 409!
     await sb.from('socios').update({ limite_mensual_gramos: 20 }).eq('id', socioId);
-    console.log('✓ Test 6: GET /api/admin/pedidos en lote + mapPedidoFromDB preservan monthlyQuota en pedidos activos e históricos OK');
+    const rReduceOk = await fetch(`${BASE_URL}/api/admin/pedidos/${activePendId}/items`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admToken}` },
+      body: JSON.stringify({ items: [{ productoId: p5.id, cantidad: 1 }] }),
+    });
+    assert.equal(rReduceOk.status, 200, 'Reducción/edición <= gramos previos debe permitirse aunque el socio ya alcance su límite');
+    const rIncreaseBlocked = await fetch(`${BASE_URL}/api/admin/pedidos/${activePendId}/items`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admToken}` },
+      body: JSON.stringify({ items: [{ productoId: p5.id, cantidad: 2 }] }),
+    });
+    assert.equal(rIncreaseBlocked.status, 409, 'Ampliación por encima de gramos previos y del límite debe seguir bloqueada');
+    await sbAdm.from('pedidos').update({ estado: 'cancelado' }).eq('id', activePendId);
+    console.log('✓ Test 6: GET /api/admin/pedidos en lote + mapPedidoFromDB + reducción en límite alcanzado OK');
 
     // 7. Admin physical regularization still works above limit
     const regOrderId = crypto.randomUUID();
