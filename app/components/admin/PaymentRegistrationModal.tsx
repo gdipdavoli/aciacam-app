@@ -107,7 +107,7 @@ export default function PaymentRegistrationModal({
     const [regDupReviewed, setRegDupReviewed] = useState(false);
 
     useEffect(() => {
-        if (!showRegularizeForm || !orderId || !regDate) {
+        if (!showRegularizeForm || (!orderId && !socioId) || !regDate) {
             setRegDupWarnings([]);
             setRegDupReviewed(false);
             return;
@@ -117,7 +117,10 @@ export default function PaymentRegistrationModal({
         let cancelled = false;
         const headers: Record<string, string> = {};
         if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
-        fetch(`/api/admin/pedidos/${orderId}/regularize-physical-delivery?mode=check_duplicates&physical_delivered_at=${encodeURIComponent(dt.toISOString())}`, {
+        const dupUrl = orderId
+            ? `/api/admin/pedidos/${orderId}/regularize-physical-delivery?mode=check_duplicates&physical_delivered_at=${encodeURIComponent(dt.toISOString())}`
+            : `/api/admin/pedidos/regularize-physical-delivery?socio_id=${encodeURIComponent(socioId!)}&physical_delivered_at=${encodeURIComponent(dt.toISOString())}`;
+        fetch(dupUrl, {
             headers,
             credentials: 'include',
         })
@@ -130,7 +133,7 @@ export default function PaymentRegistrationModal({
             })
             .catch(() => {});
         return () => { cancelled = true; };
-    }, [showRegularizeForm, orderId, regDate, session?.access_token]);
+    }, [showRegularizeForm, orderId, socioId, regDate, session?.access_token]);
     
     // Limits
     const [exceedsFlowers, setExceedsFlowers] = useState(false);
@@ -351,7 +354,7 @@ export default function PaymentRegistrationModal({
     const totalAporte = paymentLines.reduce((acc, l) => acc + (l.amount || 0), 0);
 
     const handleRegularizeSubmit = async () => {
-        if (!orderId || !isAdmin || submitting) return;
+        if ((!orderId && !socioId) || !isAdmin || submitting) return;
         setRegError(null);
         if (!regConfirmed) {
             setRegError('Debe confirmar expresamente que la entrega física ya ocurrió.');
@@ -384,25 +387,49 @@ export default function PaymentRegistrationModal({
                 : orderSummary?.tipoPedido === 'delivery'
                 ? 'entregado'
                 : (targetStatus || 'entregado');
+            const resolvedTipoPedido = orderSummary?.tipoPedido || (resolvedTarget === 'retirado' ? 'retiro_sede' : 'delivery');
             const cmdId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
                 ? crypto.randomUUID()
                 : `${Date.now()}-0000-4000-8000-000000000000`;
 
-            const res = await fetch(`/api/admin/pedidos/${orderId}/regularize-physical-delivery`, {
+            const endpoint = orderId
+                ? `/api/admin/pedidos/${orderId}/regularize-physical-delivery`
+                : `/api/admin/pedidos/regularize-physical-delivery`;
+
+            const bodyPayload = orderId
+                ? {
+                      confirm_occurred: true,
+                      target_status: resolvedTarget,
+                      physical_delivered_at: new Date(regDate).toISOString(),
+                      reason: regReason.trim(),
+                      evidence_ref: regEvidence.trim(),
+                      command_id: cmdId,
+                      payments: regPaymentsPayload,
+                      is_bonificado: regIsBonificado,
+                      duplicate_reviewed: regDupReviewed,
+                  }
+                : {
+                      socio_id: socioId,
+                      tipo_pedido: resolvedTipoPedido,
+                      target_status: resolvedTarget,
+                      items: orderItems.map((it) => ({
+                          productoId: it.productoId,
+                          cantidad: Number(it.cantidad || 1),
+                      })),
+                      physical_delivered_at: new Date(regDate).toISOString(),
+                      reason: regReason.trim(),
+                      evidence_ref: regEvidence.trim(),
+                      confirm_occurred: true,
+                      command_id: cmdId,
+                      payments: regIsBonificado ? [] : regPaymentsPayload,
+                      duplicate_reviewed: regDupReviewed,
+                  };
+
+            const res = await fetch(endpoint, {
                 method: 'POST',
                 headers,
                 credentials: 'include',
-                body: JSON.stringify({
-                    confirm_occurred: true,
-                    target_status: resolvedTarget,
-                    physical_delivered_at: new Date(regDate).toISOString(),
-                    reason: regReason.trim(),
-                    evidence_ref: regEvidence.trim(),
-                    command_id: cmdId,
-                    payments: regPaymentsPayload,
-                    is_bonificado: regIsBonificado,
-                    duplicate_reviewed: regDupReviewed,
-                }),
+                body: JSON.stringify(bodyPayload),
             });
             const data = await res.json().catch(() => ({}));
             if (!res.ok) {
@@ -490,13 +517,13 @@ export default function PaymentRegistrationModal({
                                 </div>
                             )}
 
-                            {isAdmin && !orderId && (
+                            {isAdmin && !orderId && !socioId && (
                                 <div className="text-xs text-amber-900 dark:text-amber-200 bg-background/70 border border-amber-200 dark:border-amber-900/60 p-2.5 rounded-lg">
-                                    El pedido aún no tiene identificador asignado para regularizar. Guardalo como pendiente y regularizalo desde el panel de pedidos.
+                                    El pedido aún no tiene socio ni identificador asignado para regularizar.
                                 </div>
                             )}
 
-                            {isAdmin && orderId && (
+                            {isAdmin && (orderId || socioId) && (
                                 <div className="pt-1 space-y-3">
                                     {!showRegularizeForm ? (
                                         <button
