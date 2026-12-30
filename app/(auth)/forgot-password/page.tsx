@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { createClient } from '@supabase/supabase-js';
 import { supabase } from '@/services/supabaseClient';
 import { isOutboundCommsBlocked, logCommsSimulation } from '@/app/lib/comms-guard';
 import Link from 'next/link';
@@ -21,10 +22,17 @@ export default function ForgotPasswordPage() {
         setError(null);
         setMessage(null);
 
+        const cleanEmail = email.trim().toLowerCase();
+        if (!cleanEmail) {
+            setError('Ingresá tu email.');
+            setLoading(false);
+            return;
+        }
+
         if (isOutboundCommsBlocked()) {
             logCommsSimulation({
                 channel: 'email',
-                recipient: email,
+                recipient: cleanEmail,
                 action: 'password_reset_simulated',
                 subjectOrType: 'Recuperar Contraseña'
             });
@@ -33,7 +41,22 @@ export default function ForgotPasswordPage() {
             return;
         }
 
-        const { error } = await supabase.auth.resetPasswordForEmail(email, {
+        // Usar flowType: 'implicit' para que el enlace de recuperación funcione
+        // en cualquier navegador o visor interno (Gmail/WhatsApp) sin depender de cookies PKCE.
+        const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+        const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+        const recoveryClient = url && anonKey
+            ? createClient(url, anonKey, {
+                  auth: {
+                      flowType: 'implicit',
+                      persistSession: false,
+                      autoRefreshToken: false,
+                      detectSessionInUrl: false,
+                  },
+              })
+            : supabase;
+
+        const { error } = await recoveryClient.auth.resetPasswordForEmail(cleanEmail, {
             redirectTo: `${window.location.origin}/reset-password`,
         });
 

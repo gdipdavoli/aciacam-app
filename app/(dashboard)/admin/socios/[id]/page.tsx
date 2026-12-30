@@ -158,10 +158,13 @@ const Pill = ({ status }: { status: string }) => {
 // --- INVITE WIDGET COMPONENT ---
 // --- INVITE WIDGET COMPONENT ---
 const InviteStatusWidget = ({ socioId, socioEmail, mode = 'full' }: { socioId: string, socioEmail: string, mode?: 'inline' | 'full' }) => {
+    const { session } = useAuth();
     const [status, setStatus] = useState<any>(null);
     const [loading, setLoading] = useState(false);
     const [sending, setSending] = useState(false);
     const [copying, setCopying] = useState(false);
+    const [generatingRecovery, setGeneratingRecovery] = useState(false);
+    const [recoveryCopied, setRecoveryCopied] = useState(false);
 
     const fetchStatus = async () => {
         setLoading(true);
@@ -224,6 +227,42 @@ const InviteStatusWidget = ({ socioId, socioEmail, mode = 'full' }: { socioId: s
             });
         } else {
             prompt("Copiá el link de activación:", link);
+        }
+    };
+
+    const handleCopyRecoveryLink = async () => {
+        if (!socioEmail) {
+            alert('El socio no tiene email registrado.');
+            return;
+        }
+        setGeneratingRecovery(true);
+        try {
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`;
+            const res = await fetch(`/api/admin/socios/${socioId}/recovery`, {
+                method: 'POST',
+                headers,
+                credentials: 'include',
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || !data?.recoveryUrl) {
+                throw new Error(data?.error || 'No se pudo generar el enlace de recuperación.');
+            }
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                try {
+                    await navigator.clipboard.writeText(data.recoveryUrl);
+                    setRecoveryCopied(true);
+                    setTimeout(() => setRecoveryCopied(false), 3000);
+                } catch {
+                    prompt('Copiá el enlace de recuperación (válido por un uso):', data.recoveryUrl);
+                }
+            } else {
+                prompt('Copiá el enlace de recuperación (válido por un uso):', data.recoveryUrl);
+            }
+        } catch (e: any) {
+            alert(e?.message || 'Error al generar enlace de recuperación.');
+        } finally {
+            setGeneratingRecovery(false);
         }
     };
 
@@ -316,6 +355,33 @@ const InviteStatusWidget = ({ socioId, socioEmail, mode = 'full' }: { socioId: s
 
             {/* Actions */}
             <div style={{ display: 'flex', gap: '0.5rem' }}>
+                {isActive && mode === 'full' && socioEmail && (
+                    <button
+                        type="button"
+                        onClick={handleCopyRecoveryLink}
+                        disabled={generatingRecovery}
+                        title="Generar enlace de recuperación de contraseña válido en cualquier navegador"
+                        style={{
+                            padding: '0.4rem 0.8rem',
+                            backgroundColor: recoveryCopied ? '#dcfce7' : 'hsl(var(--secondary))',
+                            color: recoveryCopied ? '#166534' : 'hsl(var(--secondary-foreground))',
+                            border: '1px solid hsl(var(--border))',
+                            borderRadius: 'var(--radius)',
+                            fontSize: '0.8rem',
+                            cursor: generatingRecovery ? 'wait' : 'pointer',
+                            opacity: generatingRecovery ? 0.7 : 1,
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '0.4rem'
+                        }}
+                    >
+                        {generatingRecovery
+                            ? 'Generando...'
+                            : recoveryCopied
+                            ? 'Enlace de recuperación copiado'
+                            : 'Copiar enlace de recuperación'}
+                    </button>
+                )}
                 {!isActive && (
                     <>
                         <button

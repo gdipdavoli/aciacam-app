@@ -34,6 +34,8 @@ async function resolve(client: SupabaseClient, url: URL): Promise<Session> {
 
     const accessToken = param('access_token');
     const refreshToken = param('refresh_token');
+    const tokenHash = url.searchParams.get('token_hash') || hash.get('token_hash');
+    const rawType = url.searchParams.get('type') || hash.get('type') || 'recovery';
     const code = url.searchParams.get('code');
     let result;
     if (accessToken || refreshToken) {
@@ -41,6 +43,13 @@ async function resolve(client: SupabaseClient, url: URL): Promise<Session> {
             throw new Error('El enlace está incompleto. Abrí el botón del correo original.');
         }
         result = await client.auth.setSession({ access_token: accessToken, refresh_token: refreshToken });
+    } else if (tokenHash) {
+        const otpType = (['recovery', 'invite', 'magiclink', 'email'].includes(rawType) ? rawType : 'recovery') as
+            | 'recovery'
+            | 'invite'
+            | 'magiclink'
+            | 'email';
+        result = await client.auth.verifyOtp({ token_hash: tokenHash, type: otpType });
     } else if (code) {
         // The SSR browser client automatically exchanges PKCE codes on startup.
         // Wait for it, then only exchange manually if the code is still present.
