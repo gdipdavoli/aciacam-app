@@ -3,6 +3,7 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { NextResponse } from 'next/server';
 import { UserRole } from '@/types';
 import { isValidCalendarDate } from '@/app/lib/date-format';
+import { getMissingRequiredSocioFields } from '@/app/lib/socio-alta-validation';
 
 // Helper de inicialización perezosa para evitar fallos de evaluación estática
 let _adminClient: SupabaseClient | null = null;
@@ -130,9 +131,11 @@ export async function POST(request: Request) {
         }
 
         // 2. Validaciones mínimas obligatorias
-        if (!nombre || !apellido || !dni || !email || !telefono) {
+        const missingFields = getMissingRequiredSocioFields({ nombre, apellido, dni, email, telefono });
+        if (missingFields.length > 0) {
             return NextResponse.json({
-                error: 'Campos requeridos faltantes: nombre, apellido, dni, email, telefono'
+                error: `Campos requeridos faltantes: ${missingFields.join(', ')}`,
+                missingFields
             }, { status: 400 });
         }
 

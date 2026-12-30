@@ -10,6 +10,7 @@ import {
     formatCalendarDate,
     getSanLuisCivilToday
 } from '@/app/lib/date-format';
+import { getMissingRequiredSocioFields, isValidSocioEmail } from '@/app/lib/socio-alta-validation';
 import {
     DOC_TYPE_LABELS,
     SELECTABLE_DOC_TYPES,
@@ -650,10 +651,29 @@ export default function NewSocioWizardPage() {
                 return false;
             }
         } else if (step === 3) {
-            // Validación de datos personales
-            if (!formData.nombre.trim()) { setValidationError("El nombre es obligatorio"); return false; }
-            if (!formData.apellido.trim()) { setValidationError("El apellido es obligatorio"); return false; }
-            if (!formData.dni.trim()) { setValidationError("El DNI es obligatorio"); return false; }
+            // Validación de datos personales y contacto obligatorio
+            const missingPersonal = getMissingRequiredSocioFields({
+                nombre: formData.nombre,
+                apellido: formData.apellido,
+                dni: formData.dni,
+                email: formData.email,
+                telefono: formData.telefono,
+            });
+            if (missingPersonal.length > 0) {
+                const labels: Record<string, string> = {
+                    nombre: 'nombre',
+                    apellido: 'apellido',
+                    dni: 'DNI',
+                    email: 'correo electrónico',
+                    telefono: 'teléfono / WhatsApp',
+                };
+                setValidationError(`Completá los campos obligatorios: ${missingPersonal.map((k) => labels[k] || k).join(', ')}`);
+                return false;
+            }
+            if (!isValidSocioEmail(formData.email)) {
+                setValidationError("El correo electrónico ingresado no tiene un formato válido");
+                return false;
+            }
 
             // Fecha de nacimiento obligatoria
             if (!formData.fechaNacimiento) {
@@ -1934,7 +1954,7 @@ export default function NewSocioWizardPage() {
                             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                                 <div>
                                     <label style={{ display: 'block', marginBottom: '0.4rem', fontSize: '0.85rem', fontWeight: 500 }}>
-                                        Correo Electrónico
+                                        Correo Electrónico *
                                     </label>
                                     <input
                                         type="email"
@@ -1953,7 +1973,7 @@ export default function NewSocioWizardPage() {
 
                                 <div>
                                     <label style={{ display: 'block', marginBottom: '0.4rem', fontSize: '0.85rem', fontWeight: 500 }}>
-                                        Teléfono / WhatsApp
+                                        Teléfono / WhatsApp *
                                     </label>
                                     <input
                                         type="tel"
@@ -2563,6 +2583,10 @@ export default function NewSocioWizardPage() {
                             <div>
                                 <span style={{ fontSize: '0.75rem', color: 'hsl(var(--muted-foreground))' }}>Email</span>
                                 <p style={{ fontWeight: 600 }}>{formData.email || '-'}</p>
+                            </div>
+                            <div>
+                                <span style={{ fontSize: '0.75rem', color: 'hsl(var(--muted-foreground))' }}>Teléfono / WhatsApp</span>
+                                <p style={{ fontWeight: 600 }}>{formData.telefono || '-'}</p>
                             </div>
                         </div>
 
